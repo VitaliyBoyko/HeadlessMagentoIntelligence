@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod registration;
+pub(crate) mod templates;
 
 const AREAS: [&str; 3] = ["base", "frontend", "adminhtml"];
 const LAYOUT_DIRS: [&str; 2] = ["layout", "page_layout"];
@@ -43,6 +44,7 @@ pub(crate) struct File {
 pub(crate) struct Inventory {
     pub layouts: BTreeMap<String, File>,
     pub components: BTreeMap<String, File>,
+    pub templates: templates::Inventory,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +70,7 @@ pub(crate) fn discover(
         timeout,
         inventory: Inventory::default(),
     };
+    let app_code = magento.join("app/code");
     for root in roots.keys() {
         if scan.expired() {
             return Ok(None);
@@ -76,13 +79,21 @@ pub(crate) fn discover(
             module_file: Some(relative(project, &root.join("etc/module.xml"))?),
             ..Location::default()
         };
+        let fallback = if let Ok(path) = root.strip_prefix(&app_code) {
+            path.to_str().map(|path| format!("app/code/{path}"))
+        } else {
+            root.strip_prefix(vendor)
+                .ok()
+                .and_then(Path::to_str)
+                .map(|path| format!("vendor/{path}"))
+        };
         for directory in scan.entries(&root.join("view"), &location, true, None)? {
             if let Some(area) = AREAS.into_iter().find(|area| directory.ends_with(area)) {
                 let location = Location {
                     area: Some(area),
                     ..location.clone()
                 };
-                scan.views(&directory, &location)?;
+                scan.views(&directory, &location, fallback.as_deref())?;
             }
         }
         if root.starts_with(vendor) {
@@ -105,6 +116,7 @@ pub(crate) fn discover(
             }
         }
     }
+    scan.web_templates(&magento.join("lib/web"), &Location::default(), None)?;
     Ok((!scan.expired()).then_some(scan.inventory))
 }
 
@@ -159,7 +171,7 @@ impl Scan<'_> {
             theme: Some(relative(self.project, root)?),
             ..Location::default()
         };
-        self.views(root, &location)?;
+        self.views(root, &location, None)?;
         for module in self.entries(root, &location, true, None)? {
             if let Some(name) = module
                 .file_name()
@@ -170,13 +182,19 @@ impl Scan<'_> {
                     module_hint: Some(name.to_owned()),
                     ..location.clone()
                 };
-                self.views(&module, &location)?;
+                self.views(&module, &location, None)?;
             }
         }
         Ok(())
     }
 
-    fn views(&mut self, root: &Path, location: &Location) -> Result<()> {
+    fn views(
+        &mut self,
+        root: &Path,
+        location: &Location,
+        fallback_root: Option<&str>,
+    ) -> Result<()> {
+        self.web_templates(&root.join("web"), location, fallback_root)?;
         self.files(&root.join("ui_component"), location, Kind::Component)?;
         for dir in LAYOUT_DIRS {
             let dir = root.join(dir);
@@ -304,6 +322,10 @@ impl Scan<'_> {
         match kind {
             Some(kind) => self.record(kind, directory, None, None, location),
             None => {
+                self.inventory
+                    .templates
+                    .incomplete
+                    .insert(relative(self.project, directory)?);
                 self.record(Kind::Layout, directory, None, None, location)?;
                 self.record(Kind::Component, directory, None, None, location)
             }

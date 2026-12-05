@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"ui_template","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"acl_or_menu","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -6019,5 +6019,290 @@ mod ui_component {
             query(&mut server, "viewed", json!({"area":"frontend"}))["status"],
             "ok"
         );
+    }
+}
+
+mod ui_template {
+    use super::*;
+
+    const CATALOG: &str = "src/app/code/Foo/Bar2";
+
+    fn tool(server: &mut Mcp, arguments: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"ui-template","parametersJson":arguments.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, path: &str) -> String {
+        tool(server, json!({"templatePath":path}))
+    }
+
+    fn paths(reply: &str) -> Vec<&str> {
+        reply
+            .lines()
+            .filter_map(|line| line.strip_prefix("file: "))
+            .collect()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    fn await_paths(server: &mut Mcp, path: &str, expected: &[&str]) {
+        await_reply(
+            || json!(query(server, path)),
+            |result| paths(result.as_str().unwrap()) == expected,
+        );
+    }
+
+    #[test]
+    fn replays_the_shared_ui_template_candidates_fixture() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/ui-template-query.json")).unwrap();
+        for (path, content) in fixture["files"].as_object().unwrap() {
+            write_file(root, path, content.as_str().unwrap());
+        }
+        let mut expected = Vec::new();
+        for index in 0..fixture["boundedCount"].as_u64().unwrap() {
+            let path =
+                format!("{CATALOG}/view/frontend/web/template/bounds/{index}/wire-bounded.html");
+            write_file(root, &path, "<div/>");
+            expected.push(path);
+        }
+        let mut server = Mcp::start(root, state.path());
+        server.initialize();
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `ui_template`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"ui_template"})
+                )
+                .contains("Required: templatePath")
+        );
+        assert!(query(&mut server, "Foo_Bar2/widget").contains("disabled"));
+        assert!(!state.path().join("index-v1").exists());
+        assert_eq!(server.configure()["status"], "ok");
+        for case in fixture["cases"].as_array().unwrap() {
+            let alias = case["templatePath"].as_str().unwrap();
+            let reply = query(&mut server, alias);
+            let want: Vec<_> = case["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| path.as_str().unwrap())
+                .collect();
+            assert_eq!(paths(&reply), want, "{reply}");
+            assert!(reply.contains(&format!(
+                "normalizedPath: {}",
+                case["normalizedPath"].as_str().unwrap()
+            )));
+            assert!(reply.contains(&format!("totalCandidates: {}", want.len())));
+            assert!(reply.contains(&format!("returnedCandidates: {}", want.len())));
+            assert!(reply.contains("truncated: false\ncoverage: Static HTML file candidates in indexed scope; no effective theme fallback"));
+            if want.is_empty() {
+                assert!(reply.starts_with("No UI template files matched"), "{reply}");
+            }
+        }
+        let bounded = query(&mut server, "wire-bounded");
+        expected.sort();
+        assert_eq!(
+            paths(&bounded),
+            expected
+                .iter()
+                .take(20)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert!(bounded.contains("totalCandidates: 21\nreturnedCandidates: 20\ntruncated: true"));
+    }
+
+    #[test]
+    fn rejects_nonliteral_template_aliases_and_keeps_the_text_contract() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(project.path().join("src")).unwrap();
+        let mut server = start(&project, &state);
+        for invalid in [
+            "Magento_Ui",
+            "Foo_Bar2/",
+            "text!Foo_Bar2/.html",
+            "../outside",
+            "Foo_Bar2/./widget",
+            "Foo_Bar2/../widget",
+            "/absolute",
+            "https://example.test/template",
+            "file:///outside",
+            r"C:\outside",
+            r"Foo_Bar2\widget",
+            "''",
+            "text!",
+            "Foo_Bar2/wi\tdget",
+        ] {
+            let reply = query(&mut server, invalid);
+            assert!(
+                reply.starts_with("Invalid templatePath"),
+                "{invalid}: {reply}"
+            );
+        }
+        assert!(query(&mut server, &"🛒".repeat(2049)).contains("maximum length is 4096"));
+        assert!(tool(&mut server, json!({})).contains("Missing required parameter `templatePath`"));
+        let error: Value = serde_json::from_str(&tool(
+            &mut server,
+            json!({"templatePath":"Foo_Bar2/widget","format":"json"}),
+        ))
+        .unwrap();
+        assert_eq!(error["status"], "invalid_request");
+        assert_eq!(error["query"], "");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("format `json` is not available")
+        );
+        assert!(!state.path().join("index-v1").exists());
+    }
+
+    #[test]
+    fn matches_case_sensitive_template_aliases_in_modules_themes_and_library_roots() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let catalog = "src/deps/acme/literal";
+        write_module(root, catalog, "Acme_Catalog");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        let module = format!("{catalog}/view/base/web/templates/card/Tile.html");
+        let fallback = "src/deps/acme/module-catalog/view/frontend/web/template/card/Tile.html";
+        let alternate = "src/vendor/acme/module-catalog/view/base/web/template/card/Tile.html";
+        let theme = "src/deps/acme/store-theme/Acme_Catalog/web/template/card/Tile.html";
+        let library = "src/lib/web/card/Tile.html";
+        write_file(root, &module, "<div/>");
+        write_file(root, fallback, "<div/>");
+        write_file(root, alternate, "<div/>");
+        write_file(root, theme, "<div/>");
+        write_file(
+            root,
+            "src/deps/acme/store-theme/composer.json",
+            r#"{"type":"magento2-theme"}"#,
+        );
+        write_file(root, library, "<div/>");
+        let mut server = start(&project, &state);
+        assert_eq!(
+            paths(&query(&mut server, "text!Acme_Catalog/card/Tile.html")),
+            [&module, theme]
+        );
+        assert_eq!(
+            paths(&query(
+                &mut server,
+                "'Acme_Catalog/templates/card/Tile.html'"
+            )),
+            [&module]
+        );
+        assert_eq!(
+            paths(&query(&mut server, "card/Tile")),
+            [&module, fallback, theme, library]
+        );
+        assert!(paths(&query(&mut server, "Acme_Catalog/card/tile")).is_empty());
+        assert!(
+            paths(&query(&mut server, "acme_Catalog/card/Tile"))
+                .iter()
+                .all(|path| *path != module)
+        );
+        let casing = "src/deps/acme/module-page-builder/view/base/web/template/Case.html";
+        write_file(root, casing, "<div/>");
+        await_paths(&mut server, "Acme_PageBuilder/Case", &[casing]);
+        fs::remove_file(root.join(&module)).unwrap();
+        await_paths(&mut server, "Acme_Catalog/card/Tile", &[fallback, theme]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_candidates_follow_renames_and_remain_confined() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = project.path();
+        let metadata = write_module(root, CATALOG, "Foo_Bar2");
+        let web = format!("{CATALOG}/view/frontend/web");
+        let dir = format!("{web}/template");
+        let source = write_file(root, &format!("{dir}/live.html"), "<div/>");
+        write_file(root, &format!("{dir}/not.html.backup"), "<div/>");
+        let outside_file = write_file(outside.path(), "outside.html", "<div/>");
+        let cache = write_file(root, "src/var/cache/internal.html", "<div/>");
+        symlink(outside_file, root.join(format!("{dir}/outside.html"))).unwrap();
+        symlink(cache, root.join(format!("{dir}/internal.html"))).unwrap();
+        symlink(".", root.join(format!("{dir}/loop"))).unwrap();
+        let mut server = start(&project, &state);
+        assert_eq!(
+            paths(&query(&mut server, "Foo_Bar2/live")),
+            [format!("{dir}/live.html")]
+        );
+        for alias in ["outside", "internal", "not", "Foo_Bar2/loop/live"] {
+            assert!(paths(&query(&mut server, alias)).is_empty());
+        }
+        let renamed = format!("{dir}/renamed.html");
+        fs::rename(source, root.join(&renamed)).unwrap();
+        await_paths(&mut server, "Foo_Bar2/renamed", &[&renamed]);
+        assert!(paths(&query(&mut server, "Foo_Bar2/live")).is_empty());
+        fs::write(
+            metadata,
+            "<config><module name=\"Foo_BarRenamed\"/></config>",
+        )
+        .unwrap();
+        await_paths(&mut server, "Foo_BarRenamed/renamed", &[&renamed]);
+        let added = format!("{web}/new/nested/widget.html");
+        write_file(root, &added, "<div/>");
+        await_paths(&mut server, "Foo_BarRenamed/new/nested/widget", &[&added]);
+        fs::remove_file(root.join(&renamed)).unwrap();
+        await_paths(&mut server, "Foo_BarRenamed/renamed", &[]);
+        drop(server);
+        let mut reopened = start(&project, &state);
+        assert_eq!(paths(&query(&mut reopened, "widget")), [added]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_inventory_keeps_local_aliases_and_recovers_unreadable_directories() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let library = root.join("src/lib/web");
+        let local = "src/lib/web/real/tile.html";
+        let alias = "src/lib/web/alias/tile.html";
+        write_file(root, local, "<div/>");
+        symlink("real", library.join("alias")).unwrap();
+        let plain = write_file(root, "src/regular-file", "An invalid directory target");
+        symlink(plain.join("child"), library.join("broken")).unwrap();
+        let mut server = start(&project, &state);
+        assert_eq!(paths(&query(&mut server, "tile")), [alias, local]);
+        let incomplete = query(&mut server, "missing");
+        assert!(incomplete.starts_with("UI template candidate coverage is incomplete"));
+        assert!(incomplete.contains("incompleteSource: src/lib/web/broken"));
+        fs::remove_file(library.join("broken")).unwrap();
+        let repaired = "src/lib/web/broken/missing.html";
+        write_file(root, repaired, "<div/>");
+        await_paths(&mut server, "missing", &[repaired]);
+        assert!(!query(&mut server, "missing").contains("incompleteSource:"));
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     index::{Index, ModuleMatch},
     layout, observers,
     project::{Project, Settings},
-    ui_component,
+    ui_component, ui_template,
     view_sources::Source as ViewSource,
 };
 
@@ -41,6 +41,7 @@ Queries:
 - `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
 - `layout_entities`: Find layout handles, block names, and container names.
 - `ui_component`: Find UI component XML definitions by component file name.
+- `ui_template`: Resolve a literal UI template alias to candidate HTML files.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -77,6 +78,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 observers::NAME => observers::SCHEMA.into(),
                 layout::NAME => layout::SCHEMA.into(),
                 ui_component::NAME => ui_component::SCHEMA.into(),
+                ui_template::NAME => ui_template::SCHEMA.into(),
                 _ => unsupported(&kind).1,
             };
         }
@@ -95,6 +97,9 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     let structured = format == "json";
     if kind == dependencies::NAME {
         return inspect_dependencies(project, &parameters);
+    }
+    if kind == ui_template::NAME {
+        return inspect_ui_template(project, &parameters, structured);
     }
     if matches!(
         kind.as_str(),
@@ -183,6 +188,40 @@ fn inspect_dependencies(project: &mut Project, parameters: &Value) -> String {
     match index.module_dependencies(&request) {
         Ok(report) => report.to_string(),
         Err(error) => dependencies::error("unavailable", &error.to_string()),
+    }
+}
+
+fn inspect_ui_template(project: &mut Project, parameters: &Value, structured: bool) -> String {
+    let kind = ui_template::NAME;
+    let raw = parameter_text(parameters, "templatePath").unwrap_or_default();
+    if structured {
+        return respond_error(
+            true,
+            kind,
+            "",
+            None,
+            "invalid_request",
+            "format `json` is not available for queryType `ui_template`. Omit format.",
+        );
+    }
+    if raw.is_empty() {
+        return "Missing required parameter `templatePath` for queryType `ui_template`. Call magento_inspect with mode `detailed_schema` and queryType `ui_template` for the expected parameters.".into();
+    }
+    let request = match ui_template::Request::parse(&raw) {
+        Ok(request) => request,
+        Err(message) => return message.into(),
+    };
+    let (settings, root) = match configured_project(project) {
+        Ok(configured) => configured,
+        Err(message) => return message,
+    };
+    let index = match ready_index(project, &settings, &root) {
+        Ok(index) => index,
+        Err((_, message)) => return message,
+    };
+    match index.ui_templates(&request) {
+        Ok(candidates) => ui_template::render(&request, &candidates),
+        Err(error) => error.to_string(),
     }
 }
 
@@ -605,16 +644,16 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" | "ui_template" | "acl_or_menu" | "js_config" => (
+        "plugins_for_method" | "acl_or_menu" | "js_config" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }

@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `observers_for_event`, `layout_entities`, and `ui_component`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
+The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `observers_for_event`, `layout_entities`, `ui_component`, and `ui_template`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -37,6 +37,8 @@ Use `observers_for_event` with `parametersJson: "{\"eventName\":\"catalog_produc
 Use `layout_entities` with `parametersJson: "{\"name\":\"catalog_product_view\",\"area\":\"frontend\",\"format\":\"json\"}"` to find layout handles, block declarations, and container declarations. The index searches module and theme layout files, including overrides targeting base layouts and parent themes. For Composer themes, a literal registration in `registration.php` supplies the area, with the package directory name as a fallback.
 
 Use `ui_component` with `parametersJson: "{\"name\":\"product_form\",\"area\":\"adminhtml\",\"format\":\"json\"}"` to find module and theme UI component XML files by full or partial basename. Results include each matching file and its root tag.
+
+Use `ui_template` with `parametersJson: "{\"templatePath\":\"text!Magento_Ui/form/element/input.html\"}"` to find literal HTML template candidates in module, theme, and library web roots. The text reply includes the normalized alias, candidate counts, and up to 20 project-relative paths.
 
 Call `magento_skills` with `{"agentTarget":"agents"}` to check installed bundles, or with `{"mode":"install","skills":["magento-inspect"],"agentTarget":"agents"}` to install a selected bundle. The tool works before Magento setup and installs into the checkout's `.agents/skills/` folder for that target. The guides are based on Magento's `2026.3.7-alpha-2` release. [Bundled skill attribution](skills/COPYING.txt) · [OSL-3.0 license](skills/LICENSE.txt)
 

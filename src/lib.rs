@@ -17,6 +17,7 @@ mod project;
 mod protocol;
 mod skills;
 mod ui_component;
+mod ui_template;
 mod view_sources;
 
 pub use index::{Index, ModuleMatch};

@@ -26,6 +26,7 @@ mod layout;
 mod observers;
 mod refresh;
 mod ui_component;
+mod ui_template;
 
 use self::refresh::Refresh;
 
@@ -240,6 +241,7 @@ impl Index {
         di::create_tables(&connection)?;
         layout::create_tables(&connection)?;
         ui_component::create_tables(&connection)?;
+        ui_template::create_tables(&connection)?;
         observers::create_tables(&connection)?;
         Ok(Self {
             project,
@@ -424,6 +426,7 @@ impl Index {
         let expired = || started.elapsed() >= timeout;
         if !layout::reconcile(&tx, views.layouts, expired)?
             || !ui_component::reconcile(&tx, views.components, expired)?
+            || !ui_template::reconcile(&tx, views.templates, expired)?
         {
             return Ok(None);
         }
@@ -497,6 +500,13 @@ impl Index {
         Vec<crate::ui_component::IncompleteSource>,
     )> {
         ui_component::query(&self.connection, key)
+    }
+
+    pub(crate) fn ui_templates(
+        &self,
+        request: &crate::ui_template::Request<'_>,
+    ) -> Result<crate::ui_template::Candidates> {
+        ui_template::query(&self.connection, request)
     }
 
     /// Read matching declarations from the current committed snapshot.
