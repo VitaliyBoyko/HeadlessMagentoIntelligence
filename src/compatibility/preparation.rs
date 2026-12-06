@@ -19,7 +19,7 @@ use tempfile::NamedTempFile;
 use crate::{discovery::read_limited, index::acquire_lock};
 
 use super::{
-    archive::{self, MAX_SNAPSHOT_BYTES, Progress, Snapshot, Summary},
+    archive::{self, MAX_SNAPSHOT_BYTES, Progress, SNAPSHOT_VERSION, Snapshot, Summary},
     releases::Version,
 };
 
@@ -44,8 +44,16 @@ pub(super) struct Run {
     pub state: State,
     pub progress: Progress,
     pub summary: Option<Summary>,
+    #[serde(default)]
+    snapshot_version: Option<u32>,
     pub error: Option<String>,
     pub continuation: Map<String, Value>,
+}
+
+impl Run {
+    pub(super) fn release_data_ready(&self) -> bool {
+        self.state == State::Completed && self.snapshot_version == Some(SNAPSHOT_VERSION)
+    }
 }
 
 #[derive(Default)]
@@ -125,6 +133,7 @@ impl Preparation {
             state: State::Running,
             progress: Progress::downloading(),
             summary: None,
+            snapshot_version: None,
             error: None,
             continuation,
         };
@@ -182,6 +191,7 @@ impl Preparation {
                         run.state = State::Completed;
                         run.progress.phase = "ready".into();
                         run.summary = Some(summary);
+                        run.snapshot_version = Some(SNAPSHOT_VERSION);
                     }
                     Err(error) => {
                         run.state = State::Failed;
@@ -348,6 +358,7 @@ fn cached_run(store: &Path, version: &str, continuation: &Map<String, Value>) ->
             ..Progress::downloading()
         },
         summary: Some(snapshot.summary),
+        snapshot_version: Some(SNAPSHOT_VERSION),
         error: None,
         continuation: continuation.clone(),
     })
@@ -489,8 +500,18 @@ mod tests {
         };
         let mut reopened = Preparation::default();
         let persisted = reopened.results(store, &id, false).unwrap().unwrap();
-        assert!(persisted.state == State::Completed);
+        assert!(persisted.release_data_ready());
         assert_eq!(persisted.continuation, continuation);
+        let mut old_report = serde_json::to_value(&persisted).unwrap();
+        old_report
+            .as_object_mut()
+            .unwrap()
+            .remove("snapshotVersion");
+        write_json(&report_path(store, &id), &old_report).unwrap();
+        let historical = reopened.results(store, &id, false).unwrap().unwrap();
+        assert!(historical.state == State::Completed);
+        assert!(!historical.release_data_ready());
+
         assert_eq!(catalog(store).unwrap().0, ["2.4.8-p5"]);
         let cached = reopened
             .start_with(
@@ -573,6 +594,7 @@ mod tests {
                 state: State::Running,
                 progress: Progress::downloading(),
                 summary: None,
+                snapshot_version: None,
                 error: None,
                 continuation: json!({"targetVersion":"2.4.9"})
                     .as_object()

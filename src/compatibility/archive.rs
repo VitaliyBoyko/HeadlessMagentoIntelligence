@@ -18,6 +18,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,8 +49,11 @@ pub(super) struct Snapshot {
 impl Snapshot {
     pub(super) fn validate(&self, requested: &str) -> Result<()> {
         ensure!(
-            self.schema_version == 1
-                && self.version == requested
+            self.schema_version == SNAPSHOT_VERSION,
+            "The prepared snapshot uses an older schema. Prepare this release again."
+        );
+        ensure!(
+            self.version == requested
                 && Version::parse(requested).is_some()
                 && self.source_url == Version::archive_url(requested),
             "Prepared data does not match the requested release."
@@ -279,8 +283,9 @@ fn index(
         current.processed_files += 1;
         progress(current.clone());
     }
+    symbols.resolve_deprecations(cancelled)?;
     let snapshot = Snapshot {
-        schema_version: 1,
+        schema_version: SNAPSHOT_VERSION,
         version: version.into(),
         source_url: Version::archive_url(version),
         summary: Summary {
@@ -435,6 +440,75 @@ mod tests {
         let reloaded: Snapshot = serde_json::from_slice(&serialized).unwrap();
         reloaded.validate("2.4.9").unwrap();
         assert!(reloaded.validate("2.4.8").is_err());
+        let mut legacy: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+        legacy["schemaVersion"] = serde_json::json!(1);
+        let legacy: Snapshot = serde_json::from_value(legacy).unwrap();
+        assert!(
+            legacy
+                .validate("2.4.9")
+                .unwrap_err()
+                .to_string()
+                .contains("Prepare this release again")
+        );
+    }
+
+    #[test]
+    fn the_prepared_snapshot_resolves_inherited_deprecations_in_release_sources() {
+        let files = [
+            (
+                "app/code/Magento/Catalog/Model/Manager.php",
+                r#"<?php
+namespace Magento\Fixture\Model;
+use Magento\Fixture\Contract\{ManagerInterface as Contract};
+class Manager extends Base implements Contract {
+    /** {@inheritDoc} */ public function addWarning() {}
+    /** @inheritdoc */ public function addSuccess() {}
+    public function unmarked() {}
+    /** Concrete documentation. */ public function documented() {}
+}
+class Child extends Manager {
+    /** @inheritDoc */ public function addWarning() {}
+}
+class Base {
+    public function addWarning() {}
+    /** The replacement is supported. */ public function addSuccess() {}
+}
+"#,
+            ),
+            (
+                "lib/internal/Magento/Fixture/ManagerInterface.php",
+                r#"<?php
+namespace Magento\Fixture\Contract;
+interface ParentInterface {
+    /** @deprecated */ public function addWarning();
+}
+interface ManagerInterface extends ParentInterface {
+    /** @deprecated */ public function addSuccess();
+    /** @deprecated */ public function unmarked();
+    /** @deprecated */ public function documented();
+}
+"#,
+            ),
+        ];
+        let snapshot = fixture("2.4.9", &files, &|| false, &mut |_| {}).unwrap();
+        assert!(
+            snapshot
+                .symbols
+                .deprecation
+                .contains(r"\Magento\Fixture\Contract\ParentInterface::addWarning()")
+        );
+        for method in [
+            r"\Magento\Fixture\Model\Manager::addWarning()",
+            r"\Magento\Fixture\Model\Child::addWarning()",
+        ] {
+            assert!(snapshot.symbols.existence.contains(method));
+            assert!(snapshot.symbols.deprecation.contains(method), "{method}");
+        }
+        for method in ["addSuccess", "unmarked", "documented"] {
+            let key = format!(r"\Magento\Fixture\Model\Manager::{method}()");
+            assert!(snapshot.symbols.existence.contains(&key));
+            assert!(!snapshot.symbols.deprecation.contains(&key), "{key}");
+        }
     }
 
     #[test]

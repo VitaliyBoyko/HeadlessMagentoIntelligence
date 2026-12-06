@@ -1,16 +1,33 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
-use crate::syntax::{contents, nodes, tree};
+use crate::{
+    php::symbols::{imports, inheritance},
+    syntax::{contents, nodes, tree},
+};
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Surface {
     pub existence: BTreeSet<String>,
     pub api: BTreeSet<String>,
     pub deprecation: BTreeSet<String>,
+    #[serde(skip)]
+    inherited_docs: InheritedDocs,
+}
+
+#[derive(Default)]
+struct InheritedDocs {
+    parents: BTreeMap<String, Vec<String>>,
+    methods: BTreeMap<String, BTreeMap<String, MethodDoc>>,
+}
+
+enum MethodDoc {
+    Deprecated,
+    Documented,
+    Inherit(String),
 }
 
 pub(super) fn parser() -> Result<Parser> {
@@ -98,6 +115,7 @@ fn scope<'a>(
     source: &'a str,
     expired: &dyn Fn() -> bool,
 ) -> Result<()> {
+    let mut aliases = BTreeMap::new();
     for node in root.named_children(&mut root.walk()) {
         anyhow::ensure!(!expired(), "Release preparation was interrupted.");
         match node.kind() {
@@ -110,15 +128,17 @@ fn scope<'a>(
                     scope(output, body, name, source, expired)?;
                 } else {
                     namespace = name;
+                    aliases.clear();
                 }
             }
+            "namespace_use_declaration" => imports(node, source, &mut aliases),
             "class_declaration"
             | "interface_declaration"
             | "trait_declaration"
             | "enum_declaration"
                 if namespace == "Magento" || namespace.starts_with("Magento\\") =>
             {
-                declaration(output, node, namespace, source);
+                declaration(output, node, namespace, &aliases, source);
             }
             _ => {}
         }
@@ -126,7 +146,13 @@ fn scope<'a>(
     Ok(())
 }
 
-fn declaration(output: &mut Surface, node: Node<'_>, namespace: &str, source: &str) {
+fn declaration(
+    output: &mut Surface,
+    node: Node<'_>,
+    namespace: &str,
+    aliases: &BTreeMap<String, String>,
+    source: &str,
+) {
     let (Some(name), Some(body)) = (
         node.child_by_field_name("name"),
         node.child_by_field_name("body"),
@@ -134,6 +160,19 @@ fn declaration(output: &mut Surface, node: Node<'_>, namespace: &str, source: &s
         return;
     };
     let class = format!("\\{namespace}\\{}", contents(name, source));
+    let class_key = symbol_key(&class);
+    let (parent, interfaces) = inheritance(node, namespace, aliases, source);
+    if parent.is_some() || !interfaces.is_empty() {
+        let parents = parent
+            .into_iter()
+            .chain(interfaces)
+            .map(|name| symbol_key(&name))
+            .collect();
+        output
+            .inherited_docs
+            .parents
+            .insert(class_key.clone(), parents);
+    }
     let api = tag(node, source, "@api");
     output.add(class.clone(), api, tag(node, source, "@deprecated"));
     for member in body.named_children(&mut body.walk()) {
@@ -171,7 +210,26 @@ fn declaration(output: &mut Surface, node: Node<'_>, namespace: &str, source: &s
                             }
                         }
                     } else {
-                        output.add(format!("{class}::{name}()"), api, deprecated);
+                        let symbol = format!("{class}::{name}()");
+                        if let Some(comment) = doc_comment(member, source) {
+                            let method_doc = if deprecated {
+                                MethodDoc::Deprecated
+                            } else if comment
+                                .split(doc_separator)
+                                .any(|word| word.eq_ignore_ascii_case("@inheritdoc"))
+                            {
+                                MethodDoc::Inherit(symbol.clone())
+                            } else {
+                                MethodDoc::Documented
+                            };
+                            output
+                                .inherited_docs
+                                .methods
+                                .entry(class_key.clone())
+                                .or_default()
+                                .insert(name.to_ascii_lowercase(), method_doc);
+                        }
+                        output.add(symbol, api, deprecated);
                     }
                 }
             }
@@ -208,16 +266,79 @@ impl Surface {
         }
         self.existence.insert(symbol);
     }
+
+    pub(super) fn resolve_deprecations(&mut self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let docs = std::mem::take(&mut self.inherited_docs);
+        for (class, methods) in &docs.methods {
+            for (method, doc) in methods {
+                anyhow::ensure!(!cancelled(), "Release preparation was cancelled.");
+                if let MethodDoc::Inherit(symbol) = doc
+                    && docs.deprecated_parent(class, method, cancelled)?
+                {
+                    self.deprecation.insert(symbol.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl InheritedDocs {
+    fn deprecated_parent(
+        &self,
+        class: &str,
+        method: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let mut pending = VecDeque::from([class]);
+        let mut seen = BTreeSet::from([class]);
+        while let Some(current) = pending.pop_front() {
+            anyhow::ensure!(!cancelled(), "Release preparation was cancelled.");
+            if current != class {
+                match self
+                    .methods
+                    .get(current)
+                    .and_then(|methods| methods.get(method))
+                {
+                    Some(MethodDoc::Deprecated) => return Ok(true),
+                    Some(MethodDoc::Documented) => return Ok(false),
+                    _ => {}
+                }
+            }
+            // Nearest declarations win. Undocumented or inherited docs continue through the archive.
+            for parent in self
+                .parents
+                .get(current)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+            {
+                if seen.insert(parent) {
+                    pending.push_back(parent);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn symbol_key(name: &str) -> String {
+    name.trim_start_matches('\\').to_ascii_lowercase()
 }
 
 fn tag(node: Node<'_>, source: &str, annotation: &str) -> bool {
+    doc_comment(node, source)
+        .is_some_and(|doc| doc.split(doc_separator).any(|word| word == annotation))
+}
+
+fn doc_comment<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     node.prev_named_sibling()
         .filter(|previous| previous.kind() == "comment")
         .and_then(|previous| contents(previous, source).strip_prefix("/**"))
-        .is_some_and(|doc| {
-            doc.split(|ch: char| ch.is_whitespace() || ch == '*')
-                .any(|word| word == annotation)
-        })
+}
+
+fn doc_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '*' | '{' | '}')
 }
 
 #[cfg(test)]

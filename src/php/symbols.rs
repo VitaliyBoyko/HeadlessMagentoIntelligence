@@ -148,7 +148,7 @@ fn region<'a>(
     true
 }
 
-fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<String, String>) {
+pub(crate) fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<String, String>) {
     if node.child_by_field_name("type").is_some() {
         return;
     }
@@ -199,6 +199,33 @@ fn expand(name: &str, namespace: &str, aliases: &BTreeMap<String, String>) -> St
     qualify(namespace, name)
 }
 
+pub(crate) fn inheritance(
+    node: Node<'_>,
+    namespace: &str,
+    aliases: &BTreeMap<String, String>,
+    source: &str,
+) -> (Option<String>, Vec<String>) {
+    let resolve = |node| expand(contents(node, source), namespace, aliases);
+    let bases = children(node)
+        .find(|child| child.kind() == "base_clause")
+        .into_iter()
+        .flat_map(children)
+        .filter(|child| name_node(*child))
+        .map(resolve);
+    if node.kind() == "interface_declaration" {
+        (None, bases.collect())
+    } else {
+        let interfaces = children(node)
+            .find(|child| child.kind() == "class_interface_clause")
+            .into_iter()
+            .flat_map(children)
+            .filter(|child| name_node(*child))
+            .map(resolve)
+            .collect();
+        (bases.into_iter().next(), interfaces)
+    }
+}
+
 fn symbol(
     node: Node<'_>,
     namespace: &str,
@@ -217,24 +244,7 @@ fn symbol(
         contents(node.child_by_field_name("name")?, source),
     );
     let resolve = |node| expand(contents(node, source), namespace, aliases);
-    let bases = children(node)
-        .find(|child| child.kind() == "base_clause")
-        .into_iter()
-        .flat_map(children)
-        .filter(|child| name_node(*child))
-        .map(resolve);
-    let (base, interfaces) = if kind == Kind::Interface {
-        (None, bases.collect())
-    } else {
-        let interfaces = children(node)
-            .find(|child| child.kind() == "class_interface_clause")
-            .into_iter()
-            .flat_map(children)
-            .filter(|child| name_node(*child))
-            .map(resolve)
-            .collect();
-        (bases.into_iter().next(), interfaces)
-    };
+    let (base, interfaces) = inheritance(node, namespace, aliases, source);
     let body = node.child_by_field_name("body")?;
     let traits = children(body)
         .filter(|child| child.kind() == "use_declaration")
