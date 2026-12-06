@@ -242,11 +242,15 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 11);
+    assert_eq!(advertised.len(), 12);
     for tool in advertised {
         if matches!(
             tool["name"].as_str(),
-            Some("get_magento_indexing_exclusions" | "configure_magento_indexing_exclusions")
+            Some(
+                "get_magento_indexing_exclusions"
+                    | "configure_magento_indexing_exclusions"
+                    | "magento_compatibility"
+            )
         ) {
             continue;
         }
@@ -8333,5 +8337,188 @@ class PluginC { public function aroundSave() {} }
             }),
         );
         assert_eq!(page2["records"][0]["name"], "A", "{page2}");
+    }
+}
+
+mod compatibility {
+    use super::*;
+    const TOOL: &str = "magento_compatibility";
+
+    fn call(server: &mut Mcp, arguments: Value, is_error: bool) -> Value {
+        let reply = server.request("tools/call", json!({"name":TOOL,"arguments":arguments}));
+        assert_eq!(reply["result"]["isError"], is_error, "{reply}");
+        assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+        assert!(reply["result"].get("structuredContent").is_none());
+        let content = &reply["result"]["content"][0];
+        assert_eq!(content["type"], "text");
+        let result: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["schemaVersion"], 1);
+        result
+    }
+
+    #[test]
+    fn compatibility_discovery_help_and_errors_use_one_typed_json_text_result() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        let tools = server.request("tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == TOOL)
+            .expect("advertised compatibility tool");
+        let fields = &tool["inputSchema"]["properties"];
+        assert_eq!(fields["targetVersion"]["type"], "string");
+        assert_eq!(fields["includeReleases"]["type"], "boolean");
+        assert_eq!(fields["excludedPaths"]["items"]["type"], "string");
+        assert!(fields.get("parametersJson").is_none());
+        let catalog = server.call("magento_intelligence", json!({"tool":TOOL}));
+        assert!(catalog.contains("Call directly as magento_compatibility."));
+        for mode in ["help", "detailed-schema"] {
+            let docs = call(&mut server, json!({"mode":mode}), false);
+            assert!(
+                docs["documentation"]
+                    .as_str()
+                    .unwrap()
+                    .contains("targetVersion")
+            );
+            assert_eq!(docs["nextStep"], "done");
+            assert_eq!(docs["successful"], true);
+        }
+        let status = call(&mut server, json!({}), false);
+        assert_eq!(status["operation"], "status");
+        assert_eq!(status["pluginEnabled"], false);
+        assert_eq!(status["nextStep"], "enable_support");
+        for (parameters, parameter) in [
+            (json!({"mode":false}), "mode"),
+            (
+                json!({"mode":"releases","includeReleases":"false"}),
+                "includeReleases",
+            ),
+            (
+                json!({"mode":"status","projectPath":state.path()}),
+                "projectPath",
+            ),
+            (
+                json!({"mode":"status","targetVersion":"../../master"}),
+                "targetVersion",
+            ),
+        ] {
+            let error = call(&mut server, parameters, true);
+            assert_eq!(error["state"], "failed");
+            assert_eq!(error["error"]["code"], "invalid_request");
+            assert_eq!(error["error"]["parameter"], parameter);
+            assert_eq!(error["nextStep"], "resolve_error");
+            assert_eq!(error["nextCall"], Value::Null);
+        }
+        assert!(!state.path().join("index-v1").exists());
+    }
+
+    #[test]
+    fn upgrade_uses_the_nested_locked_edition_and_preserves_every_preparation_option() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "src/app/code/Acme/Example", "Acme_Example");
+        write_file(
+            root,
+            "composer.lock",
+            r#"{"packages":[{"name":"magento/product-community-edition","version":"2.3.6"}]}"#,
+        );
+        write_file(
+            root,
+            "src/composer.lock",
+            r#"{"packages":[
+            {"name":"magento/magento2-base","version":"2.4.3"},
+            {"name":"magento/product-community-edition","version":"2.4.5"},
+            {"name":"magento/product-enterprise-edition","version":"v2.4.8-p5"}
+        ],"packages-dev":[{"name":"magento/product-enterprise-edition","version":"2.4.10"}]}"#,
+        );
+        let mut server = Mcp::start(root, state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        let status = call(
+            &mut server,
+            json!({"mode":"status","projectPath":root}),
+            false,
+        );
+        assert_eq!(status["detectedMagentoVersion"], "2.4.8-p5");
+        assert_eq!(status["magentoVersionSource"], "composer.lock");
+        assert_eq!(status["defaults"]["currentVersionSource"], "composer.lock");
+        assert_eq!(status["nextStep"], "select_target");
+        assert_eq!(status["pathBase"], json!(root.canonicalize().unwrap()));
+
+        let result = call(
+            &mut server,
+            json!({
+                "mode":"upgrade","targetVersion":"2.4.9","path":"src/app/code/Acme/Example",
+                "minimumSeverity":"error","excludedPaths":[]
+            }),
+            false,
+        );
+        assert_eq!(result["operation"], "upgrade");
+        assert_eq!(result["releaseDiscovery"], Value::Null);
+        assert_eq!(result["readiness"]["releaseDataReady"], false);
+        assert_eq!(
+            result["readiness"]["missingVersions"],
+            json!(["2.4.8-p5", "2.4.9"])
+        );
+        assert_eq!(result["nextStep"], "call");
+        assert_eq!(
+            result["nextCall"],
+            json!({"tool":TOOL,"arguments":{
+                "mode":"prepare","projectPath":root.canonicalize().unwrap(),
+                "targetVersion":"2.4.8-p5","analysisTargetVersion":"2.4.9","currentVersion":"2.4.8-p5",
+                "ignoreCurrentVersion":true,"explainSuppressed":true,"path":"src/app/code/Acme/Example",
+                "minimumSeverity":"error","excludedPaths":[]
+            }})
+        );
+
+        let explicit = call(
+            &mut server,
+            json!({
+                "mode":"status","targetVersion":"2.4.9","currentVersion":"2.4.9","moduleName":"Acme_Example",
+                "ignoreCurrentVersion":false
+            }),
+            false,
+        );
+        assert_eq!(explicit["defaults"]["currentVersionSource"], "explicit");
+        assert_eq!(explicit["readiness"]["missingVersions"], json!(["2.4.9"]));
+        for (args, parameter) in [
+            (json!({"mode":"upgrade","targetVersion":"2.4.9"}), "path"),
+            (
+                json!({"mode":"upgrade","path":"src","moduleName":"Acme_Example"}),
+                "path",
+            ),
+            (
+                json!({"mode":"upgrade","path":"src","targetVersion":"2.4.7"}),
+                "currentVersion",
+            ),
+            (
+                json!({"mode":"upgrade","path":"src","ignoreCurrentVersion":false,"explainSuppressed":true}),
+                "explainSuppressed",
+            ),
+        ] {
+            let invalid = call(&mut server, args, true);
+            assert_eq!(invalid["error"]["parameter"], parameter);
+            assert_eq!(invalid["nextCall"], Value::Null);
+        }
+        write_file(root, "src/composer.lock", "{invalid");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"require":{"magento/product-community-edition":"^2.4.9"}}"#,
+        );
+        let changed = call(&mut server, json!({}), false);
+        assert_eq!(changed["detectedMagentoVersion"], Value::Null);
+        assert!(
+            changed["versionDetectionWarning"]
+                .as_str()
+                .unwrap()
+                .contains("composer.lock")
+        );
+        assert!(!state.path().join("index-v1").exists());
     }
 }
