@@ -201,13 +201,21 @@ impl Service {
                 } else {
                     PlanPurpose::Status
                 };
-                let mut options = Plan::parse(
-                    project,
-                    args,
-                    context.detected,
-                    optional_version(args, "targetVersion")?,
-                    purpose,
-                )?;
+                let active = self.preparation.active_run();
+                let mut options = if let Some(run) = &active
+                    && !upgrade
+                    && context.enabled
+                {
+                    Plan::resume(project, &run.continuation, args, "targetVersion")?
+                } else {
+                    Plan::parse(
+                        project,
+                        args,
+                        context.detected,
+                        optional_version(args, "targetVersion")?,
+                        purpose,
+                    )?
+                };
                 if upgrade && options.current.is_none() {
                     return Err(Failure::invalid(
                         "currentVersion",
@@ -229,7 +237,8 @@ impl Service {
                         return Ok(reply);
                     }
                 }
-                let mut status = self.status(&context, &options)?;
+                let run_id = active.as_ref().and_then(|run| run.id.as_deref());
+                let mut status = Self::status(&context, &options, run_id)?;
                 if upgrade {
                     status["releaseDiscovery"] = release_data;
                 }
@@ -275,27 +284,7 @@ impl Service {
                     .chain(SCOPE)
                     .any(|&key| args.contains_key(key))
                 {
-                    let mut merged = found.continuation.clone();
-                    for &key in RESUME.iter().chain(SCOPE) {
-                        if let Some(value) = args.get(key) {
-                            merged.insert(key.into(), value.clone());
-                        }
-                    }
-                    // A continuation can carry a different scope while polling the same release.
-                    if args.contains_key("path") && !args.contains_key("moduleName") {
-                        merged.remove("moduleName");
-                    }
-                    if args.contains_key("moduleName") && !args.contains_key("path") {
-                        merged.remove("path");
-                    }
-                    if args.get("ignoreCurrentVersion") == Some(&Value::Bool(false))
-                        && !args.contains_key("explainSuppressed")
-                    {
-                        merged.remove("explainSuppressed");
-                    }
-                    let target = optional_version(&merged, "analysisTargetVersion")?
-                        .or(optional_version(&merged, "targetVersion")?);
-                    Plan::parse(project, &merged, None, target, PlanPurpose::Preparation)?
+                    Plan::resume(project, &found.continuation, args, "analysisTargetVersion")?
                         .arguments()
                 } else {
                     found.continuation.clone()
@@ -330,7 +319,7 @@ impl Service {
             .map_err(Failure::unavailable)
     }
 
-    fn status(&self, context: &Context<'_>, plan: &Plan) -> Reply<Value> {
+    fn status(context: &Context<'_>, plan: &Plan, active: Option<&str>) -> Reply<Value> {
         let (supported, warnings) =
             preparation::catalog(context.store).map_err(Failure::unavailable)?;
         let missing: Vec<_> = plan
@@ -344,16 +333,10 @@ impl Service {
             })
             .filter(|version| !supported.contains(version))
             .collect();
-        let active = self.preparation.active_id();
         let mut next = Value::Null;
         if context.enabled {
-            if let Some(id) = &active {
-                // A plain status probe follows the active run's saved comparison and scope.
-                let mut args = if plan.target.is_some() && !plan.scope.is_empty() {
-                    format_preparation_args(plan.arguments())
-                } else {
-                    json!({})
-                };
+            if let Some(id) = active {
+                let mut args = format_preparation_args(plan.arguments());
                 args["runId"] = json!(id);
                 next = next_call(context.project, "results", args);
             } else if let Some(version) = missing.first() {
@@ -385,7 +368,7 @@ impl Service {
             "indexSource":"prepared", "preparedVersions":supported, "cacheWarnings":warnings,
             "coverage":"Prepared Magento Open Source source snapshots. Commerce extensions and third-party dependencies are outside snapshot coverage.",
             "releaseAvailabilityNote":"Status reports local release coverage. Prepare verifies that the exact official tag exists.",
-            "activeRunIds":active.as_ref().into_iter().collect::<Vec<_>>(),
+            "activeRunIds":active.into_iter().collect::<Vec<_>>(),
             "readiness":{"targetVersion":plan.target,"ideReady":true,"releaseDataReady":release_data_ready,"ready":false,"missingVersions":missing},
             "defaults":{"currentVersion":plan.current,"currentVersionSource":plan.current_source,"targetVersion":plan.target,
                 "ignoreCurrentVersion":plan.ignore,"excludedPaths":plan.scope.get("excludedPaths").cloned().unwrap_or_else(||json!([])),
@@ -552,6 +535,39 @@ impl Plan {
             ignore,
             scope,
         })
+    }
+
+    fn resume(
+        project: &Project,
+        saved: &Map<String, Value>,
+        overrides: &Map<String, Value>,
+        target_field: &str,
+    ) -> Reply<Self> {
+        let mut merged = saved.clone();
+        for &key in PLAN.iter().chain(SCOPE) {
+            let input_key = if key == "targetVersion" {
+                target_field
+            } else {
+                key
+            };
+            if let Some(value) = overrides.get(input_key) {
+                merged.insert(key.into(), value.clone());
+            }
+        }
+        // Scope selectors are exclusive. An explicit replacement takes precedence over the saved scope.
+        if overrides.contains_key("path") && !overrides.contains_key("moduleName") {
+            merged.remove("moduleName");
+        }
+        if overrides.contains_key("moduleName") && !overrides.contains_key("path") {
+            merged.remove("path");
+        }
+        if overrides.get("ignoreCurrentVersion") == Some(&Value::Bool(false))
+            && !overrides.contains_key("explainSuppressed")
+        {
+            merged.remove("explainSuppressed");
+        }
+        let target = optional_version(&merged, "targetVersion")?;
+        Self::parse(project, &merged, None, target, PlanPurpose::Preparation)
     }
 
     fn arguments(&self) -> Map<String, Value> {
@@ -859,6 +875,131 @@ mod tests {
         assert_eq!(ready["readiness"]["ready"], false);
         assert_eq!(ready["nextStep"], "done");
         assert_eq!(ready["nextCall"], Value::Null);
+    }
+
+    #[test]
+    fn status_keeps_an_explicit_new_target_and_inherits_omitted_comparison_options() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut project = Project::open(root.path(), state.path()).unwrap();
+        assert_eq!(
+            project.configure(&json!({"action":"configure","magentoPath":".","enabled":true}))["status"],
+            "ok"
+        );
+        let store = project.compatibility_store();
+        let mut service = Service::default();
+        let original = json!({
+            "currentVersion":"2.4.8","targetVersion":"2.4.8","moduleName":"Acme_Example",
+            "minimumSeverity":"critical","ignoreCurrentVersion":true,"explainSuppressed":true
+        });
+        let (release, gate) = mpsc::channel();
+        let started = service
+            .preparation
+            .start_with(
+                &store,
+                "2.4.8".into(),
+                original.as_object().unwrap().clone(),
+                move |version, _, stop, progress| {
+                    gate.recv_timeout(Duration::from_secs(3))?;
+                    archive::fixture(version, &[], stop, progress)
+                },
+            )
+            .unwrap();
+
+        let status = request(
+            &mut service,
+            &project,
+            json!({
+                "mode":"status","targetVersion":"2.4.9"
+            }),
+            false,
+        );
+        assert_eq!(status["readiness"]["targetVersion"], "2.4.9");
+        let waiting = request(
+            &mut service,
+            &project,
+            status["nextCall"]["arguments"].clone(),
+            false,
+        );
+        let poll = waiting["nextCall"]["arguments"].clone();
+        assert_eq!(poll["runId"], json!(started.id));
+        assert_eq!(poll["analysisTargetVersion"], "2.4.9", "{waiting}");
+        assert_eq!(poll["currentVersion"], "2.4.8");
+        assert_eq!(poll["moduleName"], "Acme_Example");
+        assert_eq!(poll["minimumSeverity"], "critical");
+        assert_eq!(poll["ignoreCurrentVersion"], true);
+        assert_eq!(poll["explainSuppressed"], true);
+
+        let revised = request(
+            &mut service,
+            &project,
+            json!({
+                "mode":"status","targetVersion":"2.4.10","currentVersion":"2.4.8-p1",
+                "ignoreCurrentVersion":false,"minimumSeverity":"error"
+            }),
+            false,
+        );
+        let overridden = request(
+            &mut service,
+            &project,
+            revised["nextCall"]["arguments"].clone(),
+            false,
+        );
+        let args = &overridden["nextCall"]["arguments"];
+        assert_eq!(args["analysisTargetVersion"], "2.4.10");
+        assert_eq!(args["currentVersion"], "2.4.8-p1");
+        assert_eq!(args["ignoreCurrentVersion"], false);
+        assert_eq!(args["explainSuppressed"], false);
+        assert_eq!(args["moduleName"], "Acme_Example");
+        assert_eq!(args["minimumSeverity"], "error");
+
+        let saved = request(
+            &mut service,
+            &project,
+            json!({
+                "mode":"results","runId":started.id
+            }),
+            false,
+        );
+        assert_eq!(
+            saved["nextCall"]["arguments"]["analysisTargetVersion"],
+            "2.4.8"
+        );
+        assert_eq!(saved["nextCall"]["arguments"]["ignoreCurrentVersion"], true);
+        let invalid = request(
+            &mut service,
+            &project,
+            json!({
+                "mode":"status","targetVersion":"2.4.7"
+            }),
+            true,
+        );
+        assert_eq!(invalid["error"]["parameter"], "currentVersion");
+        assert_eq!(invalid["nextCall"], Value::Null);
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let archived = loop {
+            let result = request(&mut service, &project, poll.clone(), false);
+            if result["state"] == "completed" {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        let resumed = request(
+            &mut service,
+            &project,
+            archived["nextCall"]["arguments"].clone(),
+            false,
+        );
+        assert_eq!(resumed["readiness"]["missingVersions"], json!(["2.4.9"]));
+        assert_eq!(resumed["nextCall"]["arguments"]["mode"], "prepare");
+        assert_eq!(resumed["nextCall"]["arguments"]["targetVersion"], "2.4.9");
+        assert_eq!(
+            resumed["nextCall"]["arguments"]["moduleName"],
+            "Acme_Example"
+        );
     }
 
     #[test]

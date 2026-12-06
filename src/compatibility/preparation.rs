@@ -223,11 +223,9 @@ impl Preparation {
         Ok(start)
     }
 
-    pub(super) fn active_id(&self) -> Option<String> {
+    pub(super) fn active_run(&self) -> Option<Run> {
         let run = self.active.as_ref()?.run.lock().expect("preparation run");
-        (run.state == State::Running)
-            .then(|| run.id.clone())
-            .flatten()
+        (run.state == State::Running).then(|| run.clone())
     }
 
     pub(super) fn results(&mut self, store: &Path, id: &str, cancel: bool) -> Result<Option<Run>> {
