@@ -16,6 +16,7 @@ use super::{Context, Plan, Reply, Request};
 use crate::compatibility::Failure;
 
 const MAX_FILES: usize = 10_000;
+const MAX_DEPENDENCY_FILES: usize = 250_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,42 +293,53 @@ impl Scope {
         Ok(files)
     }
 
-    pub(super) fn symbol_sources(
-        &self,
-        files: &Files,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<BTreeSet<PathBuf>> {
-        let mut sources: BTreeSet<_> = files
-            .paths
+    pub(super) fn symbol_sources(&self, cancelled: &dyn Fn() -> bool) -> Result<BTreeSet<PathBuf>> {
+        // Scan exclusions govern finding locations. Declarations outside those paths
+        // can still determine which member a selected file uses.
+        let mut sources = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![self.project.clone()];
+        let ignored: BTreeSet<_> = self
+            .magento
             .iter()
-            .filter(|(relative, _)| file_type(Path::new(relative)) == Some("php"))
-            .map(|(_, path)| path.clone())
+            .chain(std::iter::once(&self.project))
+            .flat_map(|root| {
+                ["generated", "var", "pub/static", "pub/media"].map(|dir| root.join(dir))
+            })
             .collect();
-        if matches!(file_type(&self.path), Some("php" | "phtml" | "html"))
-            && let Some(selected) =
-                confined(&self.project, &self.path).filter(|path| path.is_file())
-        {
-            let component = self
-                .path
-                .ancestors()
-                .skip(1)
-                .take_while(|path| path.starts_with(&self.project))
-                .find(|root| {
-                    ["etc/module.xml", "theme.xml"].iter().any(|marker| {
-                        confined(&self.project, &root.join(marker))
-                            .is_some_and(|path| path.is_file())
-                    })
-                });
-            if let Some(root) = component
-                && let Some(target) = confined(&self.project, root)
+        while let Some(dir) = pending.pop() {
+            ensure!(!cancelled(), "Analysis cancelled.");
+            if !visited.insert(dir.clone()) || ignored.iter().any(|prefix| dir.starts_with(prefix))
             {
-                sources.remove(&selected);
-                sources.extend(
-                    self.walk(vec![(root.to_owned(), target)], cancelled, |path| {
-                        file_type(path) == Some("php")
-                    })?
-                    .into_values(),
-                );
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                ensure!(!cancelled(), "Analysis cancelled.");
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if matches!(entry.file_name().to_str(), Some(".git" | "node_modules")) {
+                    continue;
+                }
+                let path = entry.path();
+                let target = if kind.is_symlink() {
+                    let Some(target) = confined(&self.project, &path) else {
+                        continue;
+                    };
+                    target
+                } else {
+                    path.clone()
+                };
+                if kind.is_dir() || (kind.is_symlink() && target.is_dir()) {
+                    pending.push(target);
+                } else if matches!(file_type(&path), Some("php" | "phtml" | "html"))
+                    && (kind.is_file() || (kind.is_symlink() && target.is_file()))
+                {
+                    sources.insert(target);
+                    ensure!(
+                        sources.len() <= MAX_DEPENDENCY_FILES,
+                        "Project exceeds {MAX_DEPENDENCY_FILES} PHP and template dependency sources."
+                    );
+                }
             }
         }
         Ok(sources)

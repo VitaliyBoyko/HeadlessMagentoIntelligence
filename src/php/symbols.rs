@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub(crate) struct Symbol {
     pub interfaces: Vec<String>,
     pub traits: Vec<TraitUse>,
     pub methods: Vec<Method>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fields: BTreeSet<String>,
     pub conditional: bool,
 }
 
@@ -28,6 +30,23 @@ pub(crate) struct Symbol {
 pub(crate) struct TraitUse {
     pub names: Vec<String>,
     pub adapted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<TraitAlias>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<TraitExclusion>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TraitAlias {
+    pub owner: Option<String>,
+    pub method: String,
+    pub alias: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TraitExclusion {
+    pub owner: String,
+    pub method: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,12 +81,20 @@ impl PhpParser {
         if root.root_node().has_error() {
             return None;
         }
-        let mut symbols = Vec::new();
-        if !region(root.root_node(), "", source, expired, &mut symbols) {
-            return None;
-        }
-        Some(symbols)
+        declarations(root.root_node(), source, expired)
     }
+}
+
+pub(crate) fn declarations(
+    root: Node<'_>,
+    source: &str,
+    expired: &dyn Fn() -> bool,
+) -> Option<Vec<Symbol>> {
+    let mut symbols = Vec::new();
+    if root.has_error() || !region(root, "", source, expired, &mut symbols) {
+        return None;
+    }
+    Some(symbols)
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -253,19 +280,12 @@ fn symbol(
         namespace,
         contents(node.child_by_field_name("name")?, source),
     );
-    let resolve = |node| expand(contents(node, source), namespace, aliases);
     let (base, interfaces) = inheritance(node, namespace, aliases, source);
     let body = node.child_by_field_name("body")?;
-    let traits = children(body)
-        .filter(|child| child.kind() == "use_declaration")
-        .map(|usage| TraitUse {
-            names: children(usage)
-                .filter(|child| name_node(*child))
-                .map(resolve)
-                .collect(),
-            adapted: children(usage)
-                .any(|child| child.kind() == "use_list" && child.named_child_count() > 0),
-        })
+    let traits = trait_uses(body, namespace, aliases, source);
+    let fields = children(body)
+        .flat_map(field_names)
+        .map(|name| contents(name, source).to_owned())
         .collect();
     let methods = children(body)
         .filter(|child| child.kind() == "method_declaration")
@@ -289,6 +309,102 @@ fn symbol(
         interfaces,
         traits,
         methods,
+        fields,
         conditional,
     })
+}
+
+fn field_names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let elements = if node.kind() == "method_declaration" {
+        node.child_by_field_name("parameters")
+            .into_iter()
+            .flat_map(children)
+            .collect()
+    } else {
+        children(node).collect::<Vec<_>>()
+    };
+    elements
+        .into_iter()
+        .filter_map(|element| match element.kind() {
+            "property_promotion_parameter" | "property_element" => {
+                element.child_by_field_name("name").and_then(|name| {
+                    if name.kind() == "by_ref" {
+                        name.named_child(0)
+                    } else {
+                        Some(name)
+                    }
+                })
+            }
+            "const_element" => element
+                .named_child(0)
+                .filter(|child| child.kind() == "name"),
+            _ => None,
+        })
+}
+
+pub(crate) fn trait_uses(
+    body: Node<'_>,
+    namespace: &str,
+    aliases: &BTreeMap<String, String>,
+    source: &str,
+) -> Vec<TraitUse> {
+    let resolve = |node| expand(contents(node, source), namespace, aliases);
+    children(body)
+        .filter(|child| child.kind() == "use_declaration")
+        .map(|usage| {
+            let mut traits = TraitUse {
+                names: children(usage)
+                    .filter(|child| name_node(*child))
+                    .map(resolve)
+                    .collect(),
+                adapted: false,
+                aliases: Vec::new(),
+                exclusions: Vec::new(),
+            };
+            for clause in children(usage)
+                .filter(|child| child.kind() == "use_list")
+                .flat_map(children)
+            {
+                let mut parts = children(clause).filter(|child| child.kind() != "comment");
+                let Some(name) = parts.next() else {
+                    continue;
+                };
+                let (owner, method) = if name.kind() == "class_constant_access_expression" {
+                    let Some((owner, method)) = name.named_child(0).zip(name.named_child(1)) else {
+                        continue;
+                    };
+                    (Some(resolve(owner)), contents(method, source))
+                } else {
+                    (None, contents(name, source))
+                };
+                let method = format!("{}()", method.to_ascii_lowercase());
+                match clause.kind() {
+                    "use_as_clause" => {
+                        traits.adapted = true;
+                        if let Some(alias) = parts.find(|part| part.kind() == "name") {
+                            traits.aliases.push(TraitAlias {
+                                owner,
+                                method,
+                                alias: format!(
+                                    "{}()",
+                                    contents(alias, source).to_ascii_lowercase()
+                                ),
+                            });
+                        }
+                    }
+                    "use_instead_of_clause" => {
+                        traits.adapted = true;
+                        if let Some(excluded) = parts.next() {
+                            traits.exclusions.push(TraitExclusion {
+                                owner: resolve(excluded),
+                                method,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            traits
+        })
+        .collect()
 }

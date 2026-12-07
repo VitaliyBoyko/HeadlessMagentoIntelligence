@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     discovery,
-    php::symbols::{PhpParser, Symbol},
+    php::symbols::{Symbol, TraitUse},
 };
 
 use super::{Request, php, scope::file_type};
@@ -132,18 +132,29 @@ pub(super) fn scan(
     update: &mut dyn FnMut(Progress),
 ) -> Result<Analysis> {
     let files = request.scope.files(cancelled)?;
+    let mut php = surface::parser()?;
     let mut local = LocalSymbols::default();
-    let mut declarations = PhpParser::new()?;
-    for path in request.scope.symbol_sources(&files, cancelled)? {
-        ensure!(!cancelled(), "Analysis cancelled.");
-        if let Ok(bytes) = request.scope.source(&path)
-            && let Some(symbols) = declarations.parse(&bytes, cancelled)
-        {
-            local.add(symbols);
+    if files
+        .paths
+        .keys()
+        .any(|name| file_type(Path::new(name)) != Some("xml"))
+    {
+        for path in request.scope.symbol_sources(cancelled)? {
+            ensure!(!cancelled(), "Analysis cancelled.");
+            if let Ok(bytes) = request.scope.source(&path)
+                && bytes.windows(2).any(|pair| pair == b"<?")
+                && let Some(symbols) = php::declarations(&mut php, &bytes, cancelled)
+            {
+                local.add(
+                    symbols
+                        .into_iter()
+                        .filter(|symbol| !core_type(&symbol.name)),
+                );
+            }
         }
     }
-    let target_index = Index::new(target);
-    let current_index = current.map(Index::new);
+    let target_index = Index::new(target, &local);
+    let current_index = current.map(|snapshot| Index::new(snapshot, &local));
     let baseline = current_index.as_ref().or_else(|| {
         (request.current_version.as_deref() == Some(&target.version)).then_some(&target_index)
     });
@@ -162,7 +173,6 @@ pub(super) fn scan(
         suppressed: request.explain_suppressed.then(Suppressed::default),
         ..Default::default()
     };
-    let mut php = surface::parser()?;
     update(progress.clone());
     for (relative, path) in files.paths {
         ensure!(!cancelled(), "Analysis cancelled.");
@@ -182,10 +192,7 @@ pub(super) fn scan(
         .with_context(|| format!("Cannot analyze {relative}"))?;
         let mut displayed = BTreeMap::<usize, BTreeSet<Diagnostic>>::new();
         let mut suppressed = BTreeSet::new();
-        for reference in references
-            .into_iter()
-            .flat_map(|reference| local.resolve(reference))
-        {
+        for reference in references {
             ensure!(!cancelled(), "Analysis cancelled.");
             let existing = if request.ignore_current_version {
                 baseline
@@ -261,7 +268,7 @@ pub(super) fn scan(
 }
 
 fn identity(target: &Snapshot, current: Option<&Snapshot>, ignore: bool) -> Value {
-    const ENGINE: &str = "headless-1";
+    const ENGINE: &str = "headless-2";
     let digest = |snapshot: &Snapshot| -> String {
         let mut hash = Sha256::new();
         for names in [
@@ -275,20 +282,9 @@ fn identity(target: &Snapshot, current: Option<&Snapshot>, ignore: bool) -> Valu
             }
             hash.update([0]);
         }
-        for (name, facts) in &snapshot.symbols.types {
-            hash.update(name);
-            hash.update([u8::from(facts.interface)]);
-            for parent in &facts.parents {
-                hash.update(parent);
-                hash.update([0]);
-            }
-            hash.update([0]);
-            for method in &facts.documented_methods {
-                hash.update(method);
-                hash.update([0]);
-            }
-            hash.update([0]);
-        }
+        hash.update(
+            serde_json::to_vec(&snapshot.symbols.types).expect("serializable type metadata"),
+        );
         format!("{:x}", hash.finalize())
     };
     let current_hash = current.map(digest);
@@ -322,7 +318,7 @@ fn identity(target: &Snapshot, current: Option<&Snapshot>, ignore: bool) -> Valu
 struct LocalSymbols(BTreeMap<String, Option<Symbol>>);
 
 impl LocalSymbols {
-    fn add(&mut self, symbols: Vec<Symbol>) {
+    fn add(&mut self, symbols: impl IntoIterator<Item = Symbol>) {
         for symbol in symbols {
             self.0
                 .entry(key(&symbol.name))
@@ -330,64 +326,65 @@ impl LocalSymbols {
                 .or_insert_with(|| (!symbol.conditional).then_some(symbol));
         }
     }
-
-    fn resolve(&self, reference: Reference) -> Vec<Reference> {
-        let Some((owner, method)) = reference.symbol.split_once("::") else {
-            return vec![reference];
-        };
-        if reference.kind != Kind::Method || core_type(owner) {
-            return vec![reference];
-        }
-        let mut pending = VecDeque::from([owner]);
-        let mut visited = BTreeSet::new();
-        let mut resolved = Vec::new();
-        while let Some(owner) = pending.pop_front() {
-            if !visited.insert(key(owner)) {
-                continue;
-            }
-            if core_type(owner) {
-                resolved.push(Reference {
-                    offset: reference.offset,
-                    symbol: format!("\\{}::{method}", owner.trim_start_matches('\\')),
-                    kind: reference.kind,
-                });
-            } else if let Some(Some(symbol)) = self.0.get(&key(owner)) {
-                let shadowed = symbol.methods.iter().any(|declaration| {
-                    method
-                        .strip_suffix("()")
-                        .is_some_and(|method| declaration.name.eq_ignore_ascii_case(method))
-                });
-                if !shadowed && symbol.traits.is_empty() {
-                    pending.extend(
-                        symbol
-                            .base
-                            .iter()
-                            .chain(&symbol.interfaces)
-                            .map(String::as_str),
-                    );
-                }
-            }
-        }
-        resolved
-    }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Facts<'a> {
     name: &'a str,
     api: bool,
     deprecated: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution<'a> {
+    Core(Facts<'a>),
+    Local,
+    Absent,
+    Unknown,
+}
+
+impl<'a> Resolution<'a> {
+    fn facts(self) -> Option<Facts<'a>> {
+        match self {
+            Self::Core(facts) => Some(facts),
+            _ => None,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Absent, match_) | (match_, Self::Absent) => match_,
+            (left, right) if left == right => left,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+struct Inheritance<'a> {
+    interface: bool,
+    parent: Option<&'a str>,
+    interfaces: &'a [String],
+    traits: &'a [TraitUse],
+}
+
+type MemberQuery = (String, String, bool);
+
+#[derive(Default)]
+struct MemberSearch<'a> {
+    pending: BTreeSet<MemberQuery>,
+    completed: BTreeMap<MemberQuery, Resolution<'a>>,
+}
+
 struct Index<'a> {
     snapshot: &'a Snapshot,
+    local: &'a LocalSymbols,
     facts: BTreeMap<String, Facts<'a>>,
     types: BTreeMap<String, &'a surface::Type>,
     descendants: BTreeMap<String, Vec<&'a str>>,
 }
 
 impl<'a> Index<'a> {
-    fn new(snapshot: &'a Snapshot) -> Self {
+    fn new(snapshot: &'a Snapshot, local: &'a LocalSymbols) -> Self {
         let symbols = &snapshot.symbols;
         let facts = symbols
             .existence
@@ -410,7 +407,7 @@ impl<'a> Index<'a> {
             .collect();
         let mut descendants = BTreeMap::<_, Vec<_>>::new();
         for (name, ty) in &symbols.types {
-            for parent in &ty.parents {
+            for parent in ty.parent.iter().chain(&ty.interfaces) {
                 descendants
                     .entry(key(parent))
                     .or_default()
@@ -419,6 +416,7 @@ impl<'a> Index<'a> {
         }
         Self {
             snapshot,
+            local,
             facts,
             types,
             descendants,
@@ -432,7 +430,12 @@ impl<'a> Index<'a> {
         while let Some(name) = pending.pop_front() {
             if visited.insert(name.clone()) {
                 if let Some(ty) = self.types.get(&name) {
-                    pending.extend(ty.parents.iter().map(|parent| key(parent)));
+                    pending.extend(
+                        ty.parent
+                            .iter()
+                            .chain(&ty.interfaces)
+                            .map(|parent| key(parent)),
+                    );
                 }
                 names.push(name);
             }
@@ -441,15 +444,126 @@ impl<'a> Index<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<Facts<'a>> {
+        self.resolve(name).facts()
+    }
+
+    fn resolve(&self, name: &str) -> Resolution<'a> {
         let normalized = key(name);
-        if let Some(facts) = self.facts.get(&normalized) {
-            return Some(*facts);
+        let Some((owner, member)) = normalized.split_once("::") else {
+            return self
+                .facts
+                .get(&normalized)
+                .copied()
+                .map_or(Resolution::Absent, Resolution::Core);
+        };
+        self.member(owner, member, false, &mut MemberSearch::default())
+    }
+
+    fn member(
+        &self,
+        owner: &str,
+        member: &str,
+        from_trait: bool,
+        search: &mut MemberSearch<'a>,
+    ) -> Resolution<'a> {
+        let owner = key(owner);
+        let query = (owner.clone(), member.to_owned(), from_trait);
+        if let Some(resolved) = search.completed.get(&query) {
+            return *resolved;
         }
-        let (owner, member) = normalized.split_once("::")?;
-        self.hierarchy(owner)
-            .into_iter()
-            .skip(1)
-            .find_map(|ancestor| self.facts.get(&format!("{ancestor}::{member}")).copied())
+        if search.pending.len() >= 128 || search.pending.contains(&query) {
+            return Resolution::Unknown;
+        }
+        let inheritance = if core_type(&owner) {
+            let Some(ty) = self.types.get(&owner) else {
+                return Resolution::Absent;
+            };
+            if let Some(facts) = self.facts.get(&format!("{owner}::{member}"))
+                && !(from_trait && ty.abstract_methods.contains(member))
+            {
+                return Resolution::Core(*facts);
+            }
+            Inheritance {
+                interface: ty.interface,
+                parent: ty.parent.as_deref(),
+                interfaces: &ty.interfaces,
+                traits: &ty.traits,
+            }
+        } else {
+            let Some(Some(ty)) = self.local.0.get(&owner) else {
+                return Resolution::Unknown;
+            };
+            let own = if let Some(method) = member.strip_suffix("()") {
+                ty.methods.iter().any(|declaration| {
+                    declaration.name.eq_ignore_ascii_case(method)
+                        && !(from_trait && declaration.abstract_method)
+                })
+            } else {
+                ty.fields.contains(member)
+            };
+            if own {
+                return Resolution::Local;
+            }
+            Inheritance {
+                interface: ty.kind == crate::php::symbols::Kind::Interface,
+                parent: ty.base.as_deref(),
+                interfaces: &ty.interfaces,
+                traits: &ty.traits,
+            }
+        };
+        search.pending.insert(query.clone());
+        let result = self.inherited_member(inheritance, member, search);
+        search.pending.remove(&query);
+        search.completed.insert(query, result);
+        result
+    }
+
+    fn inherited_member(
+        &self,
+        ty: Inheritance<'_>,
+        member: &str,
+        search: &mut MemberSearch<'a>,
+    ) -> Resolution<'a> {
+        let mut composed = Resolution::Absent;
+        for usage in ty.traits {
+            for name in &usage.names {
+                let excluded = |method: &str| {
+                    usage
+                        .exclusions
+                        .iter()
+                        .any(|rule| rule.method == method && rule.owner.eq_ignore_ascii_case(name))
+                };
+                if !excluded(member) {
+                    composed = composed.combine(self.member(name, member, true, search));
+                }
+                for alias in usage.aliases.iter().filter(|alias| alias.alias == member) {
+                    let source_matches = alias.owner.as_ref().map_or_else(
+                        || !excluded(&alias.method),
+                        |owner| owner.eq_ignore_ascii_case(name),
+                    );
+                    if source_matches {
+                        composed = composed.combine(self.member(name, &alias.method, true, search));
+                    }
+                }
+            }
+        }
+        if composed != Resolution::Absent {
+            return composed;
+        }
+        if let Some(parent) = ty.parent {
+            let inherited = self.member(parent, member, false, search);
+            if inherited != Resolution::Absent {
+                return inherited;
+            }
+        }
+        // A class cannot inherit an implementation from an interface contract.
+        if !ty.interface && (member.ends_with("()") || member.starts_with('$')) {
+            return Resolution::Absent;
+        }
+        ty.interfaces
+            .iter()
+            .map(|name| self.member(name, member, false, search))
+            .fold(Resolution::Absent, Resolution::combine)
     }
 
     fn is_interface(&self, name: &str) -> bool {
@@ -558,9 +672,10 @@ fn diagnostics(
     use Kind::*;
     use Severity::{Critical, Error, Warning};
     let name = &reference.symbol;
-    let active = release.lookup(name);
+    let active = release.resolve(name);
     let previous = baseline.and_then(|baseline| baseline.lookup(name));
     let interface = active
+        .facts()
         .map(|_| release.is_interface(name))
         .or_else(|| previous.map(|_| baseline.is_some_and(|index| index.is_interface(name))))
         .unwrap_or(false);
@@ -589,7 +704,7 @@ fn diagnostics(
             symbol: name.into(),
         })
     };
-    if let Some(facts) = active {
+    if let Some(facts) = active.facts() {
         if facts.deprecated {
             add(deprecated, Warning, Reason::Deprecated, facts.name);
         }
@@ -599,15 +714,17 @@ fn diagnostics(
                 add(1428, Error, Reason::Implementation, facts.name);
             }
         }
-    } else if let Some(facts) = previous {
-        let severity = if matches!(reference.kind, ConfigConstant | ConfigMethod) {
-            Warning
-        } else {
-            Critical
-        };
-        add(missing, severity, Reason::Removed, facts.name);
-    } else if reference.kind == Method && release.interface_has_implementation_method(name) {
-        add(1449, Error, Reason::Contract, name);
+    } else if active == Resolution::Absent {
+        if let Some(facts) = previous {
+            let severity = if matches!(reference.kind, ConfigConstant | ConfigMethod) {
+                Warning
+            } else {
+                Critical
+            };
+            add(missing, severity, Reason::Removed, facts.name);
+        } else if reference.kind == Method && release.interface_has_implementation_method(name) {
+            add(1449, Error, Reason::Contract, name);
+        }
     }
     issues
 }
@@ -713,6 +830,72 @@ mod tests {
     use crate::compatibility::archive;
 
     #[test]
+    fn release_lookup_prefers_trait_implementation_over_parent() {
+        let snapshot = archive::fixture(
+            "2.4.9",
+            &[(
+                "app/code/Magento/Demo/Types.php",
+                r"<?php
+namespace Magento\Demo;
+/** @api */
+class ParentChanged { /** @deprecated */ public function run() {} }
+/** @api */
+class ParentUnchanged { public function run() {} }
+/** @api */
+trait Unchanged { public function run() {} }
+/** @api */
+trait Changed { /** @deprecated */ public function run() {} }
+trait Nested { use Changed; }
+class FromUnchanged extends ParentChanged { use Unchanged; }
+class FromChanged extends ParentUnchanged { use Nested; }
+/** @api */
+class Own extends ParentChanged { use Changed; public function run() {} }
+/** @api */
+interface Contract { public function run(); }
+abstract class AbstractReceiver implements Contract {}
+trait Requirement { abstract public function run(); }
+class FromParent extends ParentChanged { use Requirement; }
+class Adapted extends ParentChanged {
+    use Unchanged, Changed { Unchanged::run insteadof Changed; Changed::run as alias; }
+}
+",
+            )],
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let local = LocalSymbols::default();
+        let release = Index::new(&snapshot, &local);
+        for (name, deprecated, declaration) in [
+            ("FromUnchanged", false, "Unchanged"),
+            ("FromChanged", true, "Changed"),
+            ("Own", false, "Own"),
+            ("FromParent", true, "ParentChanged"),
+        ] {
+            let facts = release
+                .lookup(&format!(r"\Magento\Demo\{name}::run()"))
+                .unwrap();
+            assert_eq!(facts.name, format!(r"\Magento\Demo\{declaration}::run()"));
+            assert_eq!(facts.deprecated, deprecated);
+        }
+        let member = |method| {
+            release
+                .lookup(&format!(r"\Magento\Demo\Adapted::{method}()"))
+                .unwrap()
+        };
+        assert_eq!(member("run").name, r"\Magento\Demo\Unchanged::run()");
+        assert!(!member("run").deprecated);
+        assert_eq!(member("alias").name, r"\Magento\Demo\Changed::run()");
+        assert!(member("alias").deprecated);
+        assert!(
+            release
+                .lookup(r"\Magento\Demo\AbstractReceiver::run()")
+                .is_none()
+        );
+        assert!(release.lookup(r"\Magento\Demo\Contract::run()").is_some());
+    }
+
+    #[test]
     fn compares_rule_codes_against_parsed_release_surfaces() {
         let path = "app/code/Magento/Demo/Types.php";
         let current = archive::fixture(
@@ -763,8 +946,9 @@ interface OldContract {}
             &mut |_| {},
         )
         .unwrap();
-        let baseline = Index::new(&current);
-        let release = Index::new(&target);
+        let local = LocalSymbols::default();
+        let baseline = Index::new(&current, &local);
+        let release = Index::new(&target, &local);
         let check = |kind, name: &str, expected: &[u16]| {
             let symbol = format!("\\Magento\\Demo\\{name}");
             let actual: Vec<_> = diagnostics(

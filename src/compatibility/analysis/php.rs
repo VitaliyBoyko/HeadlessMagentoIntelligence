@@ -24,11 +24,29 @@ struct Class {
     interfaces: Vec<String>,
     properties: Bindings,
     members: BTreeSet<String>,
+    has_traits: bool,
 }
 
 struct Environment<'a> {
     names: &'a Names<'a>,
     class: Option<&'a Class>,
+}
+
+pub(super) fn declarations(
+    parser: &mut Parser,
+    bytes: &[u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<crate::php::symbols::Symbol>> {
+    let source = std::str::from_utf8(bytes).ok()?;
+    let document = tree(parser, source, cancelled)?;
+    let root = document.root_node();
+    if root.has_error() {
+        let corrected = crate::compatibility::surface::normalize_readonly_promotion(root, source)?;
+        let document = tree(parser, &corrected.source, cancelled)?;
+        crate::php::symbols::declarations(document.root_node(), &corrected.source, cancelled)
+    } else {
+        crate::php::symbols::declarations(root, source, cancelled)
+    }
 }
 
 pub(super) fn references(
@@ -169,9 +187,11 @@ impl<'a> Scanner<'a> {
                 let mut invalidated = BTreeSet::new();
                 for child in nodes(node) {
                     self.check(depth)?;
-                    if let Some(name) = assignment_name(child) {
-                        invalidated.insert(self.text(name));
-                    }
+                    invalidated.extend(
+                        written_variables(child)
+                            .into_iter()
+                            .map(|name| self.text(name)),
+                    );
                 }
                 for name in invalidated {
                     variables.remove(name);
@@ -305,6 +325,7 @@ impl<'a> Scanner<'a> {
             interfaces: Vec::new(),
             properties: Bindings::new(),
             members: BTreeSet::new(),
+            has_traits: false,
         };
         for clause in children(node) {
             let rule = match clause.kind() {
@@ -327,6 +348,7 @@ impl<'a> Scanner<'a> {
         if let Some(body) = node.child_by_field_name("body") {
             for member in children(body) {
                 match member.kind() {
+                    "use_declaration" => class.has_traits = true,
                     "property_declaration" => {
                         let env = Environment {
                             names: env.names,
@@ -472,19 +494,18 @@ impl<'a> Scanner<'a> {
             _ => text.into(),
         };
         for owner in self.owners(scope, env, variables) {
-            if let Some(class) = env
-                .class
-                .filter(|class| class.name.eq_ignore_ascii_case(&owner))
-            {
-                if class.members.contains(&if kind == Kind::Method {
-                    key.to_ascii_lowercase()
-                } else {
-                    key.clone()
-                }) {
-                    continue;
-                }
-                for parent in class.parent.iter().chain(&class.interfaces) {
-                    self.add_member(name, parent, &key, kind);
+            if owner.is_empty() {
+                if let Some(class) = env.class {
+                    let member = if kind == Kind::Method {
+                        key.to_ascii_lowercase()
+                    } else {
+                        key.clone()
+                    };
+                    if !class.has_traits && !class.members.contains(&member) {
+                        for parent in class.parent.iter().chain(&class.interfaces) {
+                            self.add_member(name, parent, &key, kind);
+                        }
+                    }
                 }
             } else {
                 self.add_member(name, &owner, &key, kind);
@@ -591,7 +612,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn add_member(&mut self, location: Node<'_>, owner: &str, member: &str, kind: Kind) {
-        if core_type(owner) || (kind == Kind::Method && !owner.is_empty()) {
+        if !owner.is_empty() && owner.len() <= 1024 {
             self.references.insert(Reference {
                 offset: location.start_byte(),
                 symbol: format!("\\{}::{member}", owner.trim_start_matches('\\')),
@@ -648,6 +669,30 @@ fn doc<'a>(node: Node<'a>, source: &str) -> Option<Node<'a>> {
     node.prev_named_sibling().filter(|previous| {
         previous.kind() == "comment" && contents(*previous, source).starts_with("/**")
     })
+}
+
+fn written_variables(node: Node<'_>) -> Vec<Node<'_>> {
+    let target = match node.kind() {
+        "foreach_statement" => node
+            .children(&mut node.walk())
+            .skip_while(|child| child.kind() != "as")
+            .skip(1)
+            .find(|child| child.is_named() && child.kind() != "comment"),
+        "assignment_expression" | "augmented_assignment_expression" => {
+            node.child_by_field_name("left")
+        }
+        _ => None,
+    };
+    let mut pending = target.into_iter().collect::<Vec<_>>();
+    let mut variables = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "variable_name" => variables.push(node),
+            "pair" | "list_literal" | "by_ref" => pending.extend(children(node)),
+            _ => {}
+        }
+    }
+    variables
 }
 
 fn assignment_name(node: Node<'_>) -> Option<Node<'_>> {

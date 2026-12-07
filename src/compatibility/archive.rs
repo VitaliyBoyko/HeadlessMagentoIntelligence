@@ -18,7 +18,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const SNAPSHOT_VERSION: u32 = 3;
+pub(super) const SNAPSHOT_VERSION: u32 = 4;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,11 +95,29 @@ impl Snapshot {
                 && self.symbols.types.iter().all(|(name, ty)| {
                     !name.contains("::")
                         && self.symbols.existence.contains(name)
-                        && ty.parents.len() <= 256
-                        && ty.parents.iter().all(|parent| {
-                            parent.starts_with('\\')
-                                && parent.len() <= 1024
-                                && !parent.contains("::")
+                        && ty.interfaces.len() <= 256
+                        && ty
+                            .traits
+                            .iter()
+                            .map(|usage| usage.names.len())
+                            .sum::<usize>()
+                            <= 256
+                        && ty
+                            .parent
+                            .iter()
+                            .chain(&ty.interfaces)
+                            .all(|name| qualified_type(name) && name.starts_with('\\'))
+                        && ty.traits.iter().all(|usage| {
+                            usage.names.iter().all(|name| qualified_type(name))
+                                && usage
+                                    .aliases
+                                    .iter()
+                                    .filter_map(|alias| alias.owner.as_deref())
+                                    .all(qualified_type)
+                                && usage
+                                    .exclusions
+                                    .iter()
+                                    .all(|excluded| qualified_type(&excluded.owner))
                         })
                 })
                 && !self.symbols.api.is_empty()
@@ -109,6 +127,10 @@ impl Snapshot {
         );
         Ok(())
     }
+}
+
+fn qualified_type(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 1024 && !name.contains("::")
 }
 
 fn counts(symbols: &Surface) -> Counts {
@@ -458,7 +480,7 @@ mod tests {
         reloaded.validate("2.4.9").unwrap();
         assert!(reloaded.validate("2.4.8").is_err());
         let mut legacy: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
-        legacy["schemaVersion"] = serde_json::json!(1);
+        legacy["schemaVersion"] = serde_json::json!(3);
         let legacy: Snapshot = serde_json::from_value(legacy).unwrap();
         assert!(
             legacy

@@ -64,7 +64,7 @@ Call `magento_compatibility` with `mode: "status"` to read the installed Magento
 
 Follow `nextCall` through release preparation, analysis, and result pages. Preparation reads the official Magento Open Source tag archives and caches their PHP symbols and type relationships. Run preparation again for snapshots written before type relationships were recorded. Set `MAGENTO_COMPATIBILITY_RELEASES_URL` to use a GitHub-compatible release catalog.
 
-To analyze directly, call `mode: "analyze"` with `targetVersion` and one path or module. The scanner reads saved PHP, PHTML, XML, and HTML files, including component tests. Use `excludedPaths` for project-relative files or directories to skip and `minimumSeverity` to filter findings. Set `ignoreCurrentVersion: true` to suppress baseline issues and `explainSuppressed: true` to see counts by rule and severity. The guided upgrade enables both options by default.
+To analyze directly, call `mode: "analyze"` with `targetVersion` and one path or module. The scanner reads saved PHP, PHTML, XML, and HTML files, including component tests. Use `excludedPaths` to skip finding locations and `minimumSeverity` to filter findings. Analysis can resolve declarations elsewhere in the connected project, including inside excluded paths. Set `ignoreCurrentVersion: true` to suppress baseline issues and `explainSuppressed: true` to see counts by rule and severity. The guided upgrade enables both options by default.
 
 Use `results` with `runId`, `offset`, and `limit` to retrieve findings and `cancel` with `runId` to stop an active run. Terminal reports are stored in the server state directory and can be reopened after a restart.
 

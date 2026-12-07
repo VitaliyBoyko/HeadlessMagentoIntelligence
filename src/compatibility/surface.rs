@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    php::symbols::{expand, imports, inheritance},
+    php::symbols::{TraitUse, imports, inheritance, trait_uses},
     syntax::{contents, nodes, tree},
 };
 
@@ -23,7 +23,11 @@ pub(super) struct Surface {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Type {
     pub interface: bool,
-    pub parents: Vec<String>,
+    pub parent: Option<String>,
+    pub interfaces: Vec<String>,
+    pub traits: Vec<TraitUse>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub abstract_methods: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub documented_methods: BTreeSet<String>,
 }
@@ -195,29 +199,36 @@ fn declaration(
     let class = format!("\\{namespace}\\{}", contents(name, source));
     let class_key = symbol_key(&class);
     let (parent, interfaces) = inheritance(node, namespace, aliases, source);
-    let mut parents: Vec<_> = parent
-        .into_iter()
-        .chain(interfaces)
-        .map(|name| format!("\\{name}"))
-        .collect();
-    if !parents.is_empty() {
+    let qualified = |name| format!("\\{name}");
+    let parent = parent.map(qualified);
+    let interfaces: Vec<_> = interfaces.into_iter().map(qualified).collect();
+    if parent.is_some() || !interfaces.is_empty() {
         output.inherited_docs.parents.insert(
             class_key.clone(),
-            parents.iter().map(|name| symbol_key(name)).collect(),
+            parent
+                .iter()
+                .chain(&interfaces)
+                .map(|name| symbol_key(name))
+                .collect(),
         );
     }
-    parents.extend(
-        body.named_children(&mut body.walk())
-            .filter(|member| member.kind() == "use_declaration")
-            .flat_map(|usage| usage.named_children(&mut usage.walk()).collect::<Vec<_>>())
-            .filter(|name| matches!(name.kind(), "name" | "qualified_name" | "relative_name"))
-            .map(|name| format!("\\{}", expand(contents(name, source), namespace, aliases))),
-    );
+    let traits = trait_uses(body, namespace, aliases, source);
+    let abstract_methods = body
+        .named_children(&mut body.walk())
+        .filter(|node| {
+            node.kind() == "method_declaration" && node.child_by_field_name("body").is_none()
+        })
+        .filter_map(|node| node.child_by_field_name("name"))
+        .map(|name| format!("{}()", contents(name, source).to_ascii_lowercase()))
+        .collect();
     output.types.insert(
         class.clone(),
         Type {
             interface: node.kind() == "interface_declaration",
-            parents,
+            parent,
+            interfaces,
+            traits,
+            abstract_methods,
             documented_methods: doc_comment(node, source)
                 .into_iter()
                 .flat_map(str::lines)

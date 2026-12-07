@@ -6,6 +6,10 @@ const CURRENT: &str = "2.4.8";
 const TARGET: &str = "2.4.9";
 
 fn snapshot(state: &Path, root: &Path, version: &str) {
+    snapshot_with_removed_fields(state, root, version, false);
+}
+
+fn snapshot_with_removed_fields(state: &Path, root: &Path, version: &str, remove_fields: bool) {
     let identity = Sha256::digest(root.canonicalize().unwrap().to_string_lossy().as_bytes());
     let path = state.join(format!(
         "compatibility-v1/{identity:x}/releases/{version}.json"
@@ -32,13 +36,17 @@ fn snapshot(state: &Path, root: &Path, version: &str) {
     } else {
         deprecation.extend([core[2], core[3], core[4]]);
     }
+    if remove_fields && version == TARGET {
+        existence.retain(|name| ![core[2], core[3]].contains(name));
+        deprecation.retain(|name| ![core[2], core[3]].contains(name));
+    }
     let mut types = serde_json::Map::new();
     for &name in &existence {
         if !name.contains("::") {
             types.insert(
                 name.into(),
                 json!({"interface":name == core[0] || name == core[6] || name == core[9],
-                "parents":if name == core[7] { vec![core[6]] } else { Vec::new() }}),
+                "parent":null,"traits":[],"interfaces":if name == core[7] { vec![core[6]] } else { Vec::new() }}),
             );
         }
     }
@@ -46,7 +54,7 @@ fn snapshot(state: &Path, root: &Path, version: &str) {
         path.parent().unwrap(),
         path.file_name().unwrap().to_str().unwrap(),
         json!({
-            "schemaVersion":3,"version":version,"sourceUrl":format!("https://codeload.github.com/magento/magento2/zip/refs/tags/{version}"),
+            "schemaVersion":4,"version":version,"sourceUrl":format!("https://codeload.github.com/magento/magento2/zip/refs/tags/{version}"),
             "summary":{"archiveSha256":"a".repeat(64),"processedFiles":10,
                 "symbolCounts":{"existence":existence.len(),"api":api.len(),"deprecation":deprecation.len()}},
             "existence":existence,"api":api,"deprecation":deprecation,
@@ -538,4 +546,192 @@ fn analysis_exclusions_cover_an_alias_and_its_target() {
         true,
     );
     assert_eq!(excluded["error"]["parameter"], "path");
+}
+
+#[test]
+fn dependency_resolution_is_the_same_for_file_directory_module_and_project() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let dependency = "src/app/code/Acme/Dependency";
+    write_module(root.path(), dependency, "Acme_Dependency");
+    write_file(
+        root.path(),
+        &format!("{dependency}/Ancestor.php"),
+        r"<?php
+namespace Acme\Dependency;
+class Ancestor extends \Magento\Demo\Base {}
+",
+    );
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Block.php"),
+        r"<?php
+namespace Acme\Example;
+class Block extends \Acme\Dependency\Ancestor {}
+",
+    );
+    let templates = format!("{MODULE}/view/frontend/templates");
+    let template = format!("{templates}/card.phtml");
+    write_file(
+        root.path(),
+        &template,
+        r"<?php /** @var \Acme\Example\Block $block */ ?>
+<?= $block->removed() ?>
+",
+    );
+    for selection in [
+        json!({"path":template}),
+        json!({"path":templates}),
+        json!({"moduleName":"Acme_Example"}),
+        json!({"path":"."}),
+        json!({"moduleName":"Acme_Example","excludedPaths":[dependency,format!("{MODULE}/Block.php")]}),
+    ] {
+        let mut arguments = selection.clone();
+        arguments["mode"] = json!("analyze");
+        arguments["targetVersion"] = json!(TARGET);
+        let first = call(&mut server, arguments, false);
+        let result = finish(&mut server, first, 500);
+        let findings = result["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{selection}: {result}");
+        assert_eq!(findings[0]["filePath"], template);
+        assert_eq!(findings[0]["code"], 1410);
+    }
+}
+
+#[test]
+fn resolves_custom_inherited_fields_and_preserves_local_overrides() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot_with_removed_fields(state.path(), root.path(), version, true);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Fields.php"),
+        r"<?php
+class Example extends \Magento\Demo\Base {}
+class Shadow extends Example { public $field; const OLD = 2; }
+class Checked extends Example { public $field; const OLD = 3; }
+function check(Example $example, Shadow $shadow) {
+    $example->field;
+    Example::OLD;
+    $shadow->field;
+    Shadow::OLD;
+}
+",
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/Fields.php")}),
+        false,
+    );
+    let result = finish(&mut server, first, 500);
+    let findings = result["findings"].as_array().unwrap();
+    let rows: Vec<_> = findings
+        .iter()
+        .map(|f| (f["line"].as_u64().unwrap(), f["code"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (3, 1515),
+            (3, 1215),
+            (4, 1515),
+            (4, 1215),
+            (6, 1514),
+            (7, 1214)
+        ],
+        "{result}"
+    );
+}
+
+#[test]
+fn resolves_nested_traits_and_falls_back_to_parent_for_other_members() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Traits.php"),
+        r"<?php
+trait Implementation { public function removed() {} }
+trait Replacement { use Implementation; }
+trait Helper { public function help() {} }
+trait Requirement { abstract public function removed(); }
+class Replaced extends \Magento\Demo\Base {
+    use Replacement;
+    public function check() {
+        $this->removed();
+        self::removed();
+        parent::removed();
+    }
+}
+class Inherited extends \Magento\Demo\Base {
+    use Helper, Requirement;
+    public function check() { $this->removed(); }
+}
+function check(Replaced $replaced, Inherited $inherited) {
+    $replaced->removed();
+    $inherited->removed();
+}
+",
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/Traits.php")}),
+        false,
+    );
+    let result = finish(&mut server, first, 500);
+    let lines: Vec<_> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == 1410)
+        .map(|f| f["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![11, 16, 20], "{result}");
+}
+
+#[test]
+fn foreach_bindings_invalidate_previous_receiver_types() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Loop.php"),
+        r"<?php
+class Replacement { public function removed() {} }
+$item = new \Magento\Demo\Base();
+$key = new \Magento\Demo\Base();
+$other = new \Magento\Demo\Base();
+foreach ([new Replacement()] as $item) { $item->removed(); }
+$item->removed();
+foreach ([[new Replacement()]] as $key => [$item]) {
+    $key->removed();
+    $item->removed();
+    $other->removed();
+}
+",
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/Loop.php")}),
+        false,
+    );
+    let result = finish(&mut server, first, 500);
+    let lines: Vec<_> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == 1410)
+        .map(|f| f["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![11], "{result}");
 }
