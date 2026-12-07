@@ -363,6 +363,12 @@ impl XmlLines {
     pub(crate) fn line_at(&self, offset: usize) -> usize {
         self.0.partition_point(|&line_break| line_break < offset) + 1
     }
+
+    pub(crate) fn position_at(&self, source: &str, offset: usize) -> (usize, usize) {
+        let line = self.line_at(offset);
+        let start = if line == 1 { 0 } else { self.0[line - 2] + 1 };
+        (line, source[start..offset].chars().count() + 1)
+    }
 }
 
 pub(crate) fn declarations(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {

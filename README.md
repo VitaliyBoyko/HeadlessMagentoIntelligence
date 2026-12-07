@@ -58,13 +58,17 @@ Call `magento_maintenance` in the default `check` mode with paths relative to Ma
 
 Call `get_magento_indexing_exclusions` to see effective exclusions and pending index refresh. Use `configure_magento_indexing_exclusions` with `{"action":"preview","additionalPaths":[".runtime"]}` to inspect proposed changes. Apply or update saves the policy and reconciles the index. Reset clears managed exclusions until you apply a policy again. The index enforces its source roots independently of these settings.
 
-## Prepare Magento upgrade data
+## Analyze Magento upgrades
 
 Call `magento_compatibility` with `mode: "status"` to read the installed Magento release from the configured root's `composer.lock`. Use `mode: "upgrade"` with a project-relative `path` or exact `moduleName`. Supply `targetVersion` for an exact release or omit it to select the next published stable feature release.
 
-Follow `nextCall` to prepare missing versions and poll preparation by `runId`. Preparation reads the official Magento Open Source tag archive and saves the PHP symbol snapshot and terminal preparation report in the server state directory. Use `mode: "cancel"` with the run ID to cancel an active preparation. Set `MAGENTO_COMPATIBILITY_RELEASES_URL` in the server environment to use a GitHub-compatible release catalog.
+Follow `nextCall` through release preparation, analysis, and result pages. Preparation reads the official Magento Open Source tag archives and caches their PHP symbols and type relationships. Run preparation again for snapshots written before type relationships were recorded. Set `MAGENTO_COMPATIBILITY_RELEASES_URL` to use a GitHub-compatible release catalog.
 
-This release workflow ends at `readiness.releaseDataReady`. Compatibility scans and findings are tracked in [issue #12](https://github.com/VitaliyBoyko/HeadlessMagentoIntelligence/issues/12).
+To analyze directly, call `mode: "analyze"` with `targetVersion` and one path or module. The scanner reads saved PHP, PHTML, XML, and HTML files, including component tests. Use `excludedPaths` to skip finding locations and `minimumSeverity` to filter findings. Analysis can resolve declarations elsewhere in the connected project, including inside excluded paths. Check `scope.dependencyResolution` for directories or sources the dependency scan skipped. Set `ignoreCurrentVersion: true` to suppress baseline issues and `explainSuppressed: true` to see counts by rule and severity. The guided upgrade enables both options by default.
+
+Use `results` with `runId`, `offset`, and `limit` to retrieve findings and `cancel` with `runId` to stop an active run. Terminal reports are stored in the server state directory and can be reopened after a restart.
+
+Coverage is based on Magento Open Source snapshots and statically resolved references. Commerce extensions, third-party APIs, and references resolved only at runtime fall outside this coverage. Removed symbols are identified by comparing the specified release snapshots.
 
 ## Regression tests
 

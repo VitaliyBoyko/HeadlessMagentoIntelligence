@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ pub(crate) enum Kind {
     Class,
     Interface,
     Trait,
+    Enum,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -21,6 +22,10 @@ pub(crate) struct Symbol {
     pub interfaces: Vec<String>,
     pub traits: Vec<TraitUse>,
     pub methods: Vec<Method>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fields: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub documented_methods: BTreeSet<String>,
     pub conditional: bool,
 }
 
@@ -28,6 +33,23 @@ pub(crate) struct Symbol {
 pub(crate) struct TraitUse {
     pub names: Vec<String>,
     pub adapted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<TraitAlias>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<TraitExclusion>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TraitAlias {
+    pub owner: Option<String>,
+    pub method: String,
+    pub alias: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TraitExclusion {
+    pub owner: String,
+    pub method: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,12 +84,23 @@ impl PhpParser {
         if root.root_node().has_error() {
             return None;
         }
-        let mut symbols = Vec::new();
-        if !region(root.root_node(), "", source, expired, &mut symbols) {
-            return None;
-        }
+        let mut symbols = declarations(root.root_node(), source, expired)?;
+        // The plugin index models interceptor classes, interfaces, and traits.
+        symbols.retain(|symbol| symbol.kind != Kind::Enum);
         Some(symbols)
     }
+}
+
+pub(crate) fn declarations(
+    root: Node<'_>,
+    source: &str,
+    expired: &dyn Fn() -> bool,
+) -> Option<Vec<Symbol>> {
+    let mut symbols = Vec::new();
+    if root.has_error() || !region(root, "", source, expired, &mut symbols) {
+        return None;
+    }
+    Some(symbols)
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -118,7 +151,10 @@ fn region<'a>(
                 }
             }
             "namespace_use_declaration" => imports(node, source, &mut aliases),
-            "class_declaration" | "interface_declaration" | "trait_declaration" => {
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
                 output.extend(symbol(node, namespace, &aliases, source, false));
             }
             "function_definition"
@@ -136,7 +172,10 @@ fn region<'a>(
                     }
                     if matches!(
                         child.kind(),
-                        "class_declaration" | "interface_declaration" | "trait_declaration"
+                        "class_declaration"
+                            | "interface_declaration"
+                            | "trait_declaration"
+                            | "enum_declaration"
                     ) {
                         output.extend(symbol(child, namespace, &aliases, source, true));
                     }
@@ -149,6 +188,16 @@ fn region<'a>(
 }
 
 pub(crate) fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<String, String>) {
+    visit_imports(node, source, |_, alias, name| {
+        aliases.insert(alias.to_ascii_lowercase(), name);
+    });
+}
+
+pub(crate) fn visit_imports<'a>(
+    node: Node<'a>,
+    source: &'a str,
+    mut visit: impl FnMut(Node<'a>, &'a str, String),
+) {
     if node.child_by_field_name("type").is_some() {
         return;
     }
@@ -164,12 +213,12 @@ pub(crate) fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<Strin
         let Some(name) = children(clause).find(|child| name_node(*child)) else {
             continue;
         };
-        let name = contents(name, source).trim_start_matches('\\');
+        let text = contents(name, source).trim_start_matches('\\');
         let alias = clause
             .child_by_field_name("alias")
             .map(|name| contents(name, source))
-            .unwrap_or_else(|| name.rsplit('\\').next().unwrap_or(name));
-        aliases.insert(alias.to_ascii_lowercase(), qualify(prefix, name));
+            .unwrap_or_else(|| text.rsplit('\\').next().unwrap_or(text));
+        visit(name, alias, qualify(prefix, text));
     }
 }
 
@@ -185,7 +234,7 @@ fn qualify(namespace: &str, name: &str) -> String {
     }
 }
 
-fn expand(name: &str, namespace: &str, aliases: &BTreeMap<String, String>) -> String {
+pub(crate) fn expand(name: &str, namespace: &str, aliases: &BTreeMap<String, String>) -> String {
     if let Some(absolute) = name.strip_prefix('\\') {
         return absolute.to_owned();
     }
@@ -237,25 +286,19 @@ fn symbol(
         "class_declaration" => Kind::Class,
         "interface_declaration" => Kind::Interface,
         "trait_declaration" => Kind::Trait,
+        "enum_declaration" => Kind::Enum,
         _ => return None,
     };
     let name = qualify(
         namespace,
         contents(node.child_by_field_name("name")?, source),
     );
-    let resolve = |node| expand(contents(node, source), namespace, aliases);
     let (base, interfaces) = inheritance(node, namespace, aliases, source);
     let body = node.child_by_field_name("body")?;
-    let traits = children(body)
-        .filter(|child| child.kind() == "use_declaration")
-        .map(|usage| TraitUse {
-            names: children(usage)
-                .filter(|child| name_node(*child))
-                .map(resolve)
-                .collect(),
-            adapted: children(usage)
-                .any(|child| child.kind() == "use_list" && child.named_child_count() > 0),
-        })
+    let traits = trait_uses(body, namespace, aliases, source);
+    let fields = children(body)
+        .flat_map(field_names)
+        .map(|name| contents(name, source).to_owned())
         .collect();
     let methods = children(body)
         .filter(|child| child.kind() == "method_declaration")
@@ -279,6 +322,126 @@ fn symbol(
         interfaces,
         traits,
         methods,
+        fields,
+        documented_methods: documented_methods(node, source),
         conditional,
     })
+}
+
+pub(crate) fn documented_methods(node: Node<'_>, source: &str) -> BTreeSet<String> {
+    node.prev_named_sibling()
+        .filter(|previous| previous.kind() == "comment")
+        .map(|comment| contents(comment, source))
+        .filter(|comment| comment.starts_with("/**"))
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|line| {
+            let tag = line
+                .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '/' || ch == '*')
+                .strip_prefix("@method")?;
+            if !tag.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let name = tag.split_once('(')?.0.split_whitespace().last()?;
+            Some(name.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn field_names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let elements = if node.kind() == "method_declaration" {
+        node.child_by_field_name("parameters")
+            .into_iter()
+            .flat_map(children)
+            .collect()
+    } else if node.kind() == "enum_case" {
+        vec![node]
+    } else {
+        children(node).collect::<Vec<_>>()
+    };
+    elements
+        .into_iter()
+        .filter_map(|element| match element.kind() {
+            "property_promotion_parameter" | "property_element" => {
+                element.child_by_field_name("name").and_then(|name| {
+                    if name.kind() == "by_ref" {
+                        name.named_child(0)
+                    } else {
+                        Some(name)
+                    }
+                })
+            }
+            "enum_case" => element.child_by_field_name("name"),
+            "const_element" => element
+                .named_child(0)
+                .filter(|child| child.kind() == "name"),
+            _ => None,
+        })
+}
+
+pub(crate) fn trait_uses(
+    body: Node<'_>,
+    namespace: &str,
+    aliases: &BTreeMap<String, String>,
+    source: &str,
+) -> Vec<TraitUse> {
+    let resolve = |node| expand(contents(node, source), namespace, aliases);
+    children(body)
+        .filter(|child| child.kind() == "use_declaration")
+        .map(|usage| {
+            let mut traits = TraitUse {
+                names: children(usage)
+                    .filter(|child| name_node(*child))
+                    .map(resolve)
+                    .collect(),
+                adapted: false,
+                aliases: Vec::new(),
+                exclusions: Vec::new(),
+            };
+            for clause in children(usage)
+                .filter(|child| child.kind() == "use_list")
+                .flat_map(children)
+            {
+                let mut parts = children(clause).filter(|child| child.kind() != "comment");
+                let Some(name) = parts.next() else {
+                    continue;
+                };
+                let (owner, method) = if name.kind() == "class_constant_access_expression" {
+                    let Some((owner, method)) = name.named_child(0).zip(name.named_child(1)) else {
+                        continue;
+                    };
+                    (Some(resolve(owner)), contents(method, source))
+                } else {
+                    (None, contents(name, source))
+                };
+                let method = format!("{}()", method.to_ascii_lowercase());
+                match clause.kind() {
+                    "use_as_clause" => {
+                        traits.adapted = true;
+                        if let Some(alias) = parts.find(|part| part.kind() == "name") {
+                            traits.aliases.push(TraitAlias {
+                                owner,
+                                method,
+                                alias: format!(
+                                    "{}()",
+                                    contents(alias, source).to_ascii_lowercase()
+                                ),
+                            });
+                        }
+                    }
+                    "use_instead_of_clause" => {
+                        traits.adapted = true;
+                        if let Some(excluded) = parts.next() {
+                            traits.exclusions.push(TraitExclusion {
+                                owner: resolve(excluded),
+                                method,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            traits
+        })
+        .collect()
 }

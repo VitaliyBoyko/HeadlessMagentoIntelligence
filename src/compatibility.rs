@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{discovery, project::Project, protocol::Cancellation};
 
+mod analysis;
 mod archive;
 mod preparation;
 mod releases;
@@ -13,10 +14,10 @@ use preparation::{Preparation, Run, State};
 use releases::{Catalog, Version};
 
 pub(crate) const NAME: &str = "magento_compatibility";
-pub(crate) const DESCRIPTION: &str = "Plan a Magento upgrade and prepare release data. Use status to detect the installed version, releases to find a published target, upgrade to preserve upgrade options, and prepare/results/cancel to manage preparation. The scan engine is tracked separately.";
+pub(crate) const DESCRIPTION: &str = "Analyze Magento upgrade compatibility for saved PHP, PHTML, XML, and HTML files. Use status or upgrade to get a guided workflow, prepare to cache official release data, and results or cancel to manage runs.";
 
-const HELP: &str = "Use status for the installed composer.lock version and local release coverage. Use releases for published Magento Open Source versions. Use upgrade with exactly one path or moduleName. Follow nextCall to prepare each required release and poll results. Persisted preparation reports remain accessible by runId. See detailed_schema for targetVersion and continuation options.";
-const SCHEMA: &str = "Modes: status, releases, upgrade, prepare, results, cancel, help, detailed_schema. Pass typed arguments directly. targetVersion and currentVersion are exact releases such as 2.4.8-p5. Upgrade without targetVersion selects the next published stable feature release. path is relative to the connected project, including a nested Magento root prefix. projectPath is optional and must identify the connected project. Prepare downloads an exact official tag. Its results require runId. Preserve nextCall arguments such as analysisTargetVersion, currentVersion, path or moduleName, minimumSeverity, ignoreCurrentVersion, explainSuppressed, and excludedPaths. Preparation covers Magento Open Source symbols. Compatibility finding generation is a separate migration.";
+const HELP: &str = "Use status for the installed composer.lock version and local release coverage. Use releases for published Magento Open Source versions. Use upgrade with exactly one path or moduleName. Follow nextCall to prepare each required release, analyze the scope, and retrieve results. Analyze also accepts a targetVersion directly. Saved reports are accessible by runId.";
+const SCHEMA: &str = "Modes: status, releases, upgrade, prepare, analyze, results, cancel, help, detailed_schema. Pass typed arguments directly. Use targetVersion and currentVersion for exact releases such as 2.4.8-p5. Analyze requires one path or moduleName. Paths are relative to the connected project, including a nested Magento root prefix. projectPath is optional and must identify the connected project. Prepare downloads an exact official tag. Use results with runId, offset (default 0), and limit (default 100, maximum 500). Cancel takes runId. Follow nextCall through preparation, analysis, and remaining result pages. ignoreCurrentVersion suppresses baseline diagnostics. explainSuppressed includes counts. Snapshots cover Magento Open Source symbols. Analysis resolves static references in saved files.";
 const SCOPE: &[&str] = &[
     "path",
     "moduleName",
@@ -33,18 +34,20 @@ const RESUME: &[&str] = &[
 
 pub(crate) fn properties() -> Value {
     json!({
-        "mode":{"type":"string","description":"status (default), releases, upgrade, prepare, results, cancel, help, detailed_schema."},
+        "mode":{"type":"string","description":"status (default), releases, upgrade, prepare, analyze, results, cancel, help, detailed_schema."},
         "projectPath":{"type":"string","description":"Absolute directory of the connected project."},
         "targetVersion":{"type":"string","description":"Exact upgrade target or release to prepare."},
         "currentVersion":{"type":"string","description":"Explicit baseline. Defaults to the configured Magento root's composer.lock."},
         "path":{"type":"string","description":"Project-relative or absolute in-project analysis path."},
         "moduleName":{"type":"string","description":"Exact Vendor_Module identifier. Use instead of path."},
         "minimumSeverity":{"type":"string","description":"warning (default), error, or critical. Preserved across preparation."},
-        "ignoreCurrentVersion":{"type":"boolean","description":"Suppress baseline issues in the eventual scan. Defaults to true for upgrade."},
-        "explainSuppressed":{"type":"boolean","description":"Include suppression counts in the eventual scan. Requires ignoreCurrentVersion."},
+        "ignoreCurrentVersion":{"type":"boolean","description":"Suppress baseline issues in the scan. Defaults to true for upgrade."},
+        "explainSuppressed":{"type":"boolean","description":"Include suppression counts in the scan. Requires ignoreCurrentVersion."},
         "excludedPaths":{"type":"array","items":{"type":"string"},"description":"Explicit project paths to exclude. Empty overrides defaults."},
         "includeReleases":{"type":"boolean","description":"Include the full published catalog on releases."},
-        "runId":{"type":"string","description":"Preparation ID for results or cancel."},
+        "runId":{"type":"string","description":"Preparation or analysis ID for results or cancel."},
+        "offset":{"type":"integer","minimum":0,"description":"Zero-based offset for an analysis results page."},
+        "limit":{"type":"integer","minimum":1,"maximum":500,"description":"Page size for analysis results. Defaults to 100."},
         "analysisTargetVersion":{"type":"string","description":"Preserved original target when preparing a different baseline release."}
     })
 }
@@ -53,8 +56,10 @@ pub(crate) fn properties() -> Value {
 pub(crate) struct Service {
     published: Catalog,
     preparation: Preparation,
+    analysis: analysis::Runs,
 }
 
+#[derive(Debug)]
 struct Failure {
     code: &'static str,
     message: String,
@@ -147,12 +152,9 @@ impl Service {
             "status" | "upgrade" => validate_keys(args, &[PLAN, SCOPE])?,
             "releases" => validate_keys(args, &[&["currentVersion", "includeReleases"]])?,
             "prepare" => validate_keys(args, &[RESUME, SCOPE, &["targetVersion"]])?,
-            "results" | "cancel" => validate_keys(args, &[RESUME, SCOPE, &["runId"]])?,
-            "analyze" => {
-                return Err(Failure::unavailable(anyhow::anyhow!(
-                    "Compatibility analysis is outside the release preparation workflow."
-                )));
-            }
+            "results" => validate_keys(args, &[RESUME, SCOPE, &["runId", "offset", "limit"]])?,
+            "cancel" => validate_keys(args, &[RESUME, SCOPE, &["runId"]])?,
+            "analyze" => validate_keys(args, &[PLAN, SCOPE])?,
             _ => {
                 return Err(Failure::invalid(
                     "mode",
@@ -239,6 +241,12 @@ impl Service {
                 }
                 let run_id = active.as_ref().and_then(|run| run.id.as_deref());
                 let mut status = Self::status(&context, &options, run_id)?;
+                status["activeRunIds"] = json!(
+                    run_id
+                        .into_iter()
+                        .chain(self.analysis.active_id().as_deref())
+                        .collect::<Vec<_>>()
+                );
                 if upgrade {
                     status["releaseDiscovery"] = release_data;
                 }
@@ -263,12 +271,82 @@ impl Service {
                     .map_err(Failure::unavailable)?;
                 Ok(preparation_view(&context, &run))
             }
+            "analyze" => {
+                ensure_enabled(context.enabled)?;
+                let target = optional_version(args, "targetVersion")?.ok_or_else(|| {
+                    Failure::invalid("targetVersion", "An exact targetVersion is required.")
+                })?;
+                let plan = Plan::parse(
+                    project,
+                    args,
+                    context.detected,
+                    Some(target),
+                    PlanPurpose::Analyze,
+                )?;
+                let request = analysis::request(&context, &plan)?;
+                let target_snapshot = preparation::prepared(&store, target).ok().flatten();
+                let baseline = plan.current.as_deref().filter(|current| *current != target);
+                let current_snapshot = baseline
+                    .and_then(|version| preparation::prepared(&store, version).ok().flatten());
+                if target_snapshot.is_none() || (baseline.is_some() && current_snapshot.is_none()) {
+                    let active = self.preparation.active_run();
+                    let active_id = active.as_ref().and_then(|run| run.id.as_deref());
+                    let mut status = Self::status(&context, &plan, active_id)?;
+                    status["state"] = json!("blocked");
+                    status["currentVersion"] = json!(plan.current);
+                    status["targetVersion"] = json!(target);
+                    status["coverage"] = json!({
+                        "supportedVersions":status["supportedVersions"],
+                        "missingVersions":status["readiness"]["missingVersions"],
+                        "currentVersionCovered":status["currentVersionCovered"],
+                        "targetVersionCovered":target_snapshot.is_some()
+                    });
+                    let (kind, message) = if target_snapshot.is_none() {
+                        (
+                            "unsupported_target_version",
+                            "Prepare compatibility data for targetVersion before starting the scan.",
+                        )
+                    } else {
+                        (
+                            "unsupported_current_version",
+                            "Prepare compatibility data for currentVersion before starting the scan.",
+                        )
+                    };
+                    status["error"] = json!({"code":"coverage_required","kind":kind,"message":message,"recoverable":true});
+                    return Ok(status);
+                }
+                let snapshots = (target_snapshot.expect("covered target"), current_snapshot);
+                let run = self
+                    .analysis
+                    .start(&store, request, snapshots)
+                    .map_err(Failure::unavailable)?;
+                Ok(analysis::view(&context, &run, 0, 100))
+            }
             "results" | "cancel" => {
                 let id = optional_text(args, "runId")?
-                    .ok_or_else(|| Failure::invalid("runId", "A preparation runId is required."))?;
-                if !preparation::valid_id(id) {
-                    return Err(Failure::invalid("runId", "Invalid preparation runId."));
+                    .ok_or_else(|| Failure::invalid("runId", "A runId is required."))?;
+                if analysis::valid_id(id) {
+                    let page_fields: &[&str] = if mode == "results" {
+                        &["runId", "offset", "limit"]
+                    } else {
+                        &["runId"]
+                    };
+                    validate_keys(args, &[page_fields])?;
+                    let offset = page_number(args, "offset", 0, 0, i32::MAX as usize)?;
+                    let limit = page_number(args, "limit", 100, 1, 500)?;
+                    let run = self
+                        .analysis
+                        .results(&store, id, mode == "cancel")
+                        .map_err(Failure::unavailable)?
+                        .ok_or_else(|| {
+                            Failure::invalid("runId", "No retained analysis report has this runId.")
+                        })?;
+                    return Ok(analysis::view(&context, &run, offset, limit));
                 }
+                if !preparation::valid_id(id) {
+                    return Err(Failure::invalid("runId", "Invalid runId."));
+                }
+                validate_keys(args, &[RESUME, SCOPE, &["runId"]])?;
                 let Some(mut found) = self
                     .preparation
                     .results(&store, id, false)
@@ -343,9 +421,13 @@ impl Service {
                 let mut args = format_preparation_args(plan.arguments());
                 args["targetVersion"] = json!(version);
                 next = next_call(context.project, "prepare", args);
+            } else if plan.target.is_some() && !plan.scope.is_empty() {
+                next = next_call(context.project, "analyze", json!(plan.arguments()));
             }
         }
         let release_data_ready = plan.target.is_some() && missing.is_empty();
+        let ready = context.enabled && release_data_ready && active.is_none();
+        let scoped = !plan.scope.is_empty();
         let next_action = if !context.enabled {
             "Enable Magento support with configure_magento_project."
         } else if active.is_some() {
@@ -355,21 +437,25 @@ impl Service {
         } else if !missing.is_empty() {
             "Follow nextCall to prepare the missing release data."
         } else {
-            "Release data is ready. This migration stage ends at release preparation."
+            if scoped {
+                "Follow nextCall to analyze the selected scope."
+            } else {
+                "Call analyze with a path or moduleName and these version options."
+            }
         };
         let mut status = json!({
-            "analysisAvailable":false, "analysisIdentity":null,
+            "analysisAvailable":context.enabled, "analysisIdentity":null,
             "detectedMagentoVersion":context.detected,
             "magentoVersionSource":context.detected.map(|_| "composer.lock"),
             "versionDetectionWarning":context.detected.is_none().then_some("Magento version could not be read from composer.lock. Provide currentVersion explicitly when needed."),
-            "pluginEnabled":context.enabled, "uctEnabled":false, "indexing":false,
+            "pluginEnabled":context.enabled, "uctEnabled":context.enabled, "indexing":false,
             "supportedVersions":supported, "latestSupportedVersion":supported.last(),
             "currentVersionCovered":plan.current.as_ref().is_some_and(|version| supported.contains(version)),
             "indexSource":"prepared", "preparedVersions":supported, "cacheWarnings":warnings,
             "coverage":"Prepared Magento Open Source source snapshots. Commerce extensions and third-party dependencies are outside snapshot coverage.",
             "releaseAvailabilityNote":"Status reports local release coverage. Prepare verifies that the exact official tag exists.",
             "activeRunIds":active.into_iter().collect::<Vec<_>>(),
-            "readiness":{"targetVersion":plan.target,"ideReady":true,"releaseDataReady":release_data_ready,"ready":false,"missingVersions":missing},
+            "readiness":{"targetVersion":plan.target,"ideReady":true,"releaseDataReady":release_data_ready,"ready":ready,"missingVersions":missing},
             "defaults":{"currentVersion":plan.current,"currentVersionSource":plan.current_source,"targetVersion":plan.target,
                 "ignoreCurrentVersion":plan.ignore,"excludedPaths":plan.scope.get("excludedPaths").cloned().unwrap_or_else(||json!([])),
                 "excludedPathsSource":if plan.scope.contains_key("excludedPaths") {"explicit"} else {"default"}},
@@ -405,6 +491,7 @@ enum PlanPurpose {
     Status,
     Upgrade,
     Preparation,
+    Analyze,
 }
 
 struct Plan {
@@ -433,6 +520,7 @@ impl Plan {
             upgrade
                 || ignore
                 || scoped
+                || purpose == PlanPurpose::Analyze
                 || target.is_none_or(|target| Version::parse(installed) <= Version::parse(target))
         });
         let current = explicit.or(detected);
@@ -463,7 +551,9 @@ impl Plan {
         }
         let path = optional_text(args, "path")?;
         let module = optional_text(args, "moduleName")?;
-        if (upgrade || scoped) && path.is_some() == module.is_some() {
+        if (matches!(purpose, PlanPurpose::Upgrade | PlanPurpose::Analyze) || scoped)
+            && path.is_some() == module.is_some()
+        {
             return Err(Failure::invalid(
                 "path",
                 "Provide exactly one of path or moduleName.",
@@ -666,6 +756,24 @@ fn boolean(args: &Map<String, Value>, key: &str, default: bool) -> Reply<bool> {
     })
 }
 
+fn page_number(
+    args: &Map<String, Value>,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Reply<usize> {
+    let Some(value) = args.get(key) else {
+        return Ok(default);
+    };
+    value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .or_else(|| value.as_str().and_then(|value| value.trim().parse().ok()))
+        .filter(|value| (min..=max).contains(value))
+        .ok_or_else(|| Failure::invalid(key, format!("Provide an integer from {min} to {max}.")))
+}
+
 fn next_call(project: &Project, mode: &str, mut args: Value) -> Value {
     args["mode"] = json!(mode);
     args["projectPath"] = json!(project.path);
@@ -710,6 +818,7 @@ fn envelope(mut body: Value, requested: &str) -> Value {
     let next_mode = body["nextCall"]["arguments"]["mode"].as_str();
     let state = match body["state"].as_str() {
         Some("failed") => "failed",
+        Some("blocked") => "blocked",
         Some("cancelled") => "cancelled",
         Some("running") => "running",
         _ if matches!(requested, "status" | "upgrade") && next_mode == Some("results") => "running",
@@ -727,6 +836,8 @@ fn envelope(mut body: Value, requested: &str) -> Value {
         && body["readiness"]["targetVersion"].is_null()
     {
         "select_target"
+    } else if matches!(requested, "status" | "upgrade") && body["readiness"]["ready"] == true {
+        "analyze"
     } else {
         "done"
     };
@@ -741,7 +852,7 @@ fn envelope(mut body: Value, requested: &str) -> Value {
     fields.extend([
         ("schemaVersion".into(), json!(1)),
         ("state".into(), json!(state)),
-        ("terminal".into(), json!(!polling)),
+        ("terminal".into(), json!(!polling && state != "blocked")),
         ("successful".into(), json!(success)),
         ("complete".into(), json!(success)),
         ("pollRequired".into(), json!(polling)),
@@ -872,9 +983,9 @@ mod tests {
         );
         assert_eq!(ready["outcome"], "release_data_ready");
         assert_eq!(ready["readiness"]["releaseDataReady"], true);
-        assert_eq!(ready["readiness"]["ready"], false);
-        assert_eq!(ready["nextStep"], "done");
-        assert_eq!(ready["nextCall"], Value::Null);
+        assert_eq!(ready["readiness"]["ready"], true);
+        assert_eq!(ready["nextStep"], "call");
+        assert_eq!(ready["nextCall"]["arguments"]["mode"], "analyze");
     }
 
     #[test]

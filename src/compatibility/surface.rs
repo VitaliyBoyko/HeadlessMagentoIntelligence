@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    php::symbols::{imports, inheritance},
+    php::symbols::{TraitUse, documented_methods, imports, inheritance, trait_uses},
     syntax::{contents, nodes, tree},
 };
 
@@ -14,8 +14,22 @@ pub(super) struct Surface {
     pub existence: BTreeSet<String>,
     pub api: BTreeSet<String>,
     pub deprecation: BTreeSet<String>,
+    #[serde(default)]
+    pub types: BTreeMap<String, Type>,
     #[serde(skip)]
     inherited_docs: InheritedDocs,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Type {
+    pub interface: bool,
+    pub parent: Option<String>,
+    pub interfaces: Vec<String>,
+    pub traits: Vec<TraitUse>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub abstract_methods: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub documented_methods: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -51,13 +65,33 @@ pub(super) fn extend(
     let corrected = normalize_readonly_promotion(root, source)
         .context("Release PHP contains syntax errors.")?;
     let document =
-        tree(parser, &corrected, expired).context("PHP release parsing was interrupted")?;
+        tree(parser, &corrected.source, expired).context("PHP release parsing was interrupted")?;
     let root = document.root_node();
     anyhow::ensure!(!root.has_error(), "Release PHP contains syntax errors.");
-    scope(output, root, "", &corrected, expired)
+    scope(output, root, "", &corrected.source, expired)
 }
 
-fn normalize_readonly_promotion(root: Node<'_>, source: &str) -> Option<String> {
+pub(super) struct NormalizedPhp {
+    pub source: String,
+    insertions: BTreeSet<usize>,
+}
+
+impl NormalizedPhp {
+    pub(super) fn original_offset(&self, corrected_offset: usize) -> usize {
+        const INSERTION_LENGTH: usize = "public ".len();
+        let inserted = self
+            .insertions
+            .iter()
+            .enumerate()
+            .take_while(|(index, offset)| {
+                **offset + (index + 1) * INSERTION_LENGTH <= corrected_offset
+            })
+            .count();
+        corrected_offset - inserted * INSERTION_LENGTH
+    }
+}
+
+pub(super) fn normalize_readonly_promotion(root: Node<'_>, source: &str) -> Option<NormalizedPhp> {
     // The grammar requires explicit visibility for PHP's implicit public readonly promotions.
     let mut offsets = BTreeSet::new();
     for constructor in
@@ -99,13 +133,16 @@ fn normalize_readonly_promotion(root: Node<'_>, source: &str) -> Option<String> 
     }
     let mut corrected = String::new();
     let mut previous = 0;
-    for offset in offsets {
+    for &offset in &offsets {
         corrected.push_str(&source[previous..offset]);
         corrected.push_str("public ");
         previous = offset;
     }
     corrected.push_str(&source[previous..]);
-    Some(corrected)
+    Some(NormalizedPhp {
+        source: corrected,
+        insertions: offsets,
+    })
 }
 
 fn scope<'a>(
@@ -162,17 +199,39 @@ fn declaration(
     let class = format!("\\{namespace}\\{}", contents(name, source));
     let class_key = symbol_key(&class);
     let (parent, interfaces) = inheritance(node, namespace, aliases, source);
+    let qualified = |name| format!("\\{name}");
+    let parent = parent.map(qualified);
+    let interfaces: Vec<_> = interfaces.into_iter().map(qualified).collect();
     if parent.is_some() || !interfaces.is_empty() {
-        let parents = parent
-            .into_iter()
-            .chain(interfaces)
-            .map(|name| symbol_key(&name))
-            .collect();
-        output
-            .inherited_docs
-            .parents
-            .insert(class_key.clone(), parents);
+        output.inherited_docs.parents.insert(
+            class_key.clone(),
+            parent
+                .iter()
+                .chain(&interfaces)
+                .map(|name| symbol_key(name))
+                .collect(),
+        );
     }
+    let traits = trait_uses(body, namespace, aliases, source);
+    let abstract_methods = body
+        .named_children(&mut body.walk())
+        .filter(|node| {
+            node.kind() == "method_declaration" && node.child_by_field_name("body").is_none()
+        })
+        .filter_map(|node| node.child_by_field_name("name"))
+        .map(|name| format!("{}()", contents(name, source).to_ascii_lowercase()))
+        .collect();
+    output.types.insert(
+        class.clone(),
+        Type {
+            interface: node.kind() == "interface_declaration",
+            parent,
+            interfaces,
+            traits,
+            abstract_methods,
+            documented_methods: documented_methods(node, source),
+        },
+    );
     let api = tag(node, source, "@api");
     output.add(class.clone(), api, tag(node, source, "@deprecated"));
     for member in body.named_children(&mut body.walk()) {

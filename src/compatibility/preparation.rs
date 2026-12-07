@@ -24,7 +24,7 @@ use super::{
 };
 
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_REPORTS: usize = 100;
+pub(super) const MAX_REPORTS: usize = 100;
 const MAX_REPORT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -116,7 +116,7 @@ impl Preparation {
         if let Some(run) = cached_run(store, &version, &continuation) {
             return Ok(run);
         }
-        prune(store)?;
+        prune(store, valid_id)?;
         let marker = tempfile::Builder::new()
             .prefix("prepare-")
             .rand_bytes(24)
@@ -362,7 +362,7 @@ fn cached_run(store: &Path, version: &str, continuation: &Map<String, Value>) ->
     })
 }
 
-fn prepared(store: &Path, version: &str) -> Result<Option<Snapshot>> {
+pub(super) fn prepared(store: &Path, version: &str) -> Result<Option<Snapshot>> {
     let file = snapshot_path(store, version);
     let bytes = match read_limited(&file, MAX_SNAPSHOT_BYTES) {
         Ok(bytes) => bytes,
@@ -384,12 +384,16 @@ pub(super) fn report_info(store: &Path, id: &str) -> Value {
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
-    id.strip_prefix("prepare-").is_some_and(|suffix| {
+    valid_run_id("prepare-", id)
+}
+
+pub(super) fn valid_run_id(prefix: &str, id: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
 }
 
-fn report_path(store: &Path, id: &str) -> PathBuf {
+pub(super) fn report_path(store: &Path, id: &str) -> PathBuf {
     store.join("reports").join(format!("{id}.json"))
 }
 
@@ -411,11 +415,11 @@ fn read_report(path: &Path, id: &str) -> Result<Option<Run>> {
     Ok(Some(run))
 }
 
-fn expired(modified: SystemTime) -> bool {
+pub(super) fn expired(modified: SystemTime) -> bool {
     modified.elapsed().is_ok_and(|age| age >= RETENTION)
 }
 
-fn prune(store: &Path) -> Result<()> {
+pub(super) fn prune(store: &Path, valid_id: impl Fn(&str) -> bool) -> Result<()> {
     let mut newest = Vec::new();
     for report in fs::read_dir(store.join("reports"))? {
         let report = report?;
@@ -424,7 +428,7 @@ fn prune(store: &Path) -> Result<()> {
             && path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .is_some_and(valid_id)
+                .is_some_and(&valid_id)
             && report.file_type()?.is_file()
         {
             newest.push((report.metadata()?.modified()?, path));
@@ -439,7 +443,7 @@ fn prune(store: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_json(path: &Path, value: &impl Serialize) -> Result<NamedTempFile> {
+pub(super) fn stage_json(path: &Path, value: &impl Serialize) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(path.parent().expect("state file directory"))?;
     {
         use io::Write;
@@ -451,7 +455,7 @@ fn stage_json(path: &Path, value: &impl Serialize) -> Result<NamedTempFile> {
     Ok(file)
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     stage_json(path, value)?.persist(path)?;
     Ok(())
 }
