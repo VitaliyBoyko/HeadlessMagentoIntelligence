@@ -11,6 +11,7 @@ pub(crate) enum Kind {
     Class,
     Interface,
     Trait,
+    Enum,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +24,8 @@ pub(crate) struct Symbol {
     pub methods: Vec<Method>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub fields: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub documented_methods: BTreeSet<String>,
     pub conditional: bool,
 }
 
@@ -81,7 +84,10 @@ impl PhpParser {
         if root.root_node().has_error() {
             return None;
         }
-        declarations(root.root_node(), source, expired)
+        let mut symbols = declarations(root.root_node(), source, expired)?;
+        // The plugin index models interceptor classes, interfaces, and traits.
+        symbols.retain(|symbol| symbol.kind != Kind::Enum);
+        Some(symbols)
     }
 }
 
@@ -145,7 +151,10 @@ fn region<'a>(
                 }
             }
             "namespace_use_declaration" => imports(node, source, &mut aliases),
-            "class_declaration" | "interface_declaration" | "trait_declaration" => {
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
                 output.extend(symbol(node, namespace, &aliases, source, false));
             }
             "function_definition"
@@ -163,7 +172,10 @@ fn region<'a>(
                     }
                     if matches!(
                         child.kind(),
-                        "class_declaration" | "interface_declaration" | "trait_declaration"
+                        "class_declaration"
+                            | "interface_declaration"
+                            | "trait_declaration"
+                            | "enum_declaration"
                     ) {
                         output.extend(symbol(child, namespace, &aliases, source, true));
                     }
@@ -274,6 +286,7 @@ fn symbol(
         "class_declaration" => Kind::Class,
         "interface_declaration" => Kind::Interface,
         "trait_declaration" => Kind::Trait,
+        "enum_declaration" => Kind::Enum,
         _ => return None,
     };
     let name = qualify(
@@ -310,8 +323,29 @@ fn symbol(
         traits,
         methods,
         fields,
+        documented_methods: documented_methods(node, source),
         conditional,
     })
+}
+
+pub(crate) fn documented_methods(node: Node<'_>, source: &str) -> BTreeSet<String> {
+    node.prev_named_sibling()
+        .filter(|previous| previous.kind() == "comment")
+        .map(|comment| contents(comment, source))
+        .filter(|comment| comment.starts_with("/**"))
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|line| {
+            let tag = line
+                .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '/' || ch == '*')
+                .strip_prefix("@method")?;
+            if !tag.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let name = tag.split_once('(')?.0.split_whitespace().last()?;
+            Some(name.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 fn field_names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -320,6 +354,8 @@ fn field_names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
             .into_iter()
             .flat_map(children)
             .collect()
+    } else if node.kind() == "enum_case" {
+        vec![node]
     } else {
         children(node).collect::<Vec<_>>()
     };
@@ -335,6 +371,7 @@ fn field_names(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
                     }
                 })
             }
+            "enum_case" => element.child_by_field_name("name"),
             "const_element" => element
                 .named_child(0)
                 .filter(|child| child.kind() == "name"),

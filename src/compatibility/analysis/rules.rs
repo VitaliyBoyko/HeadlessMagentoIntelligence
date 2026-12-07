@@ -13,7 +13,10 @@ use crate::{
     php::symbols::{Symbol, TraitUse},
 };
 
-use super::{Request, php, scope::file_type};
+use super::{
+    Request, php,
+    scope::{DependencyCoverage, file_type},
+};
 use crate::compatibility::{archive::Snapshot, surface};
 
 const MAX_FINDINGS: usize = 50_000;
@@ -94,13 +97,16 @@ pub(super) struct Analysis {
     modules: usize,
     themes: usize,
     suppressed: Option<Suppressed>,
+    #[serde(default)]
+    dependency_resolution: Option<DependencyCoverage>,
 }
 
 impl Analysis {
     pub(super) fn scope(&self) -> Value {
         json!({"fileTypeCounts":self.file_type_counts,"testFiles":self.test_files,
             "testFileClassification":"Case-insensitive Test/Tests/Fixture/Fixtures/_files path segments relative to pathBase.",
-            "includesTests":true})
+            "includesTests":true,
+            "dependencyResolution":self.dependency_resolution.as_ref().map(DependencyCoverage::describe)})
     }
 
     pub(super) fn summary(&self) -> Value {
@@ -134,24 +140,34 @@ pub(super) fn scan(
     let files = request.scope.files(cancelled)?;
     let mut php = surface::parser()?;
     let mut local = LocalSymbols::default();
+    let mut dependency_resolution = None;
     if files
         .paths
         .keys()
         .any(|name| file_type(Path::new(name)) != Some("xml"))
     {
-        for path in request.scope.symbol_sources(cancelled)? {
+        let mut coverage = DependencyCoverage::default();
+        for path in request.scope.symbol_sources(cancelled, &mut coverage)? {
             ensure!(!cancelled(), "Analysis cancelled.");
-            if let Ok(bytes) = request.scope.source(&path)
-                && bytes.windows(2).any(|pair| pair == b"<?")
-                && let Some(symbols) = php::declarations(&mut php, &bytes, cancelled)
-            {
+            let Ok(bytes) = request.scope.source(&path) else {
+                request.scope.skip_dependency(&path, &mut coverage);
+                continue;
+            };
+            if !bytes.windows(2).any(|pair| pair == b"<?") {
+                continue;
+            }
+            if let Some(symbols) = php::declarations(&mut php, &bytes, cancelled) {
                 local.add(
                     symbols
                         .into_iter()
                         .filter(|symbol| !core_type(&symbol.name)),
                 );
+            } else {
+                request.scope.skip_dependency(&path, &mut coverage);
             }
         }
+        ensure!(!cancelled(), "Analysis cancelled.");
+        dependency_resolution = Some(coverage);
     }
     let target_index = Index::new(target, &local);
     let current_index = current.map(|snapshot| Index::new(snapshot, &local));
@@ -171,6 +187,7 @@ pub(super) fn scan(
         modules: files.modules,
         themes: files.themes,
         suppressed: request.explain_suppressed.then(Suppressed::default),
+        dependency_resolution,
         ..Default::default()
     };
     update(progress.clone());
@@ -268,7 +285,7 @@ pub(super) fn scan(
 }
 
 fn identity(target: &Snapshot, current: Option<&Snapshot>, ignore: bool) -> Value {
-    const ENGINE: &str = "headless-2";
+    const ENGINE: &str = "headless-3";
     let digest = |snapshot: &Snapshot| -> String {
         let mut hash = Sha256::new();
         for names in [
@@ -406,10 +423,18 @@ impl<'a> Index<'a> {
             .map(|(name, ty)| (key(name), ty))
             .collect();
         let mut descendants = BTreeMap::<_, Vec<_>>::new();
-        for (name, ty) in &symbols.types {
-            for parent in ty.parent.iter().chain(&ty.interfaces) {
+        let links = symbols
+            .types
+            .iter()
+            .map(|(name, ty)| (name, ty.parent.as_ref(), &ty.interfaces))
+            .chain(local.0.values().filter_map(|ty| {
+                let ty = ty.as_ref()?;
+                Some((&ty.name, ty.base.as_ref(), &ty.interfaces))
+            }));
+        for (name, parent, interfaces) in links {
+            for ancestor in parent.into_iter().chain(interfaces) {
                 descendants
-                    .entry(key(parent))
+                    .entry(key(ancestor))
                     .or_default()
                     .push(name.as_str());
             }
@@ -578,31 +603,56 @@ impl<'a> Index<'a> {
         })
     }
 
+    fn interface_metadata(&self, name: &str) -> Option<(&[String], &BTreeSet<String>)> {
+        let name = key(name);
+        if core_type(&name) {
+            let ty = self.types.get(&name)?;
+            ty.interface
+                .then_some((&ty.interfaces, &ty.documented_methods))
+        } else {
+            let ty = self.local.0.get(&name)?.as_ref()?;
+            (ty.kind == crate::php::symbols::Kind::Interface)
+                .then_some((&ty.interfaces, &ty.documented_methods))
+        }
+    }
+
     fn interface_has_implementation_method(&self, name: &str) -> bool {
         let Some((owner, method)) = name.split_once("::") else {
             return false;
         };
-        if !self.types.get(&key(owner)).is_some_and(|ty| ty.interface) {
-            return false;
-        }
         let method_name = method.trim_end_matches("()").to_ascii_lowercase();
-        if self.hierarchy(owner).iter().any(|name| {
-            self.types
-                .get(name)
-                .is_some_and(|ty| ty.documented_methods.contains(&method_name))
-        }) {
-            return false;
-        }
+        let mut covered = false;
         let mut visited = BTreeSet::new();
         let mut pending = VecDeque::from([key(owner)]);
-        while let Some(owner) = pending.pop_front() {
-            if !visited.insert(owner.clone()) {
-                continue;
+        while let Some(contract) = pending.pop_front() {
+            if visited.insert(contract.clone())
+                && let Some((parents, documented)) = self.interface_metadata(&contract)
+            {
+                if documented.contains(&method_name) {
+                    return false;
+                }
+                covered |= core_type(&contract);
+                pending.extend(parents.iter().map(|name| key(name)));
             }
-            if let Some(descendants) = self.descendants.get(&owner) {
+        }
+        if !covered {
+            return false;
+        }
+
+        // Implementation evidence must belong to this contract. Implementing its
+        // parent interface alone does not make a class an implementation of it.
+        visited.clear();
+        pending.push_back(key(owner));
+        while let Some(receiver) = pending.pop_front() {
+            if visited.insert(receiver.clone())
+                && let Some(descendants) = self.descendants.get(&receiver)
+            {
                 for descendant in descendants {
-                    if !self.is_interface(descendant)
-                        && self.lookup(&format!("{descendant}::{method}")).is_some()
+                    if self.interface_metadata(descendant).is_none()
+                        && matches!(
+                            self.resolve(&format!("{descendant}::{method}")),
+                            Resolution::Core(_) | Resolution::Local
+                        )
                     {
                         return true;
                     }

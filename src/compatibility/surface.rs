@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    php::symbols::{TraitUse, imports, inheritance, trait_uses},
+    php::symbols::{TraitUse, documented_methods, imports, inheritance, trait_uses},
     syntax::{contents, nodes, tree},
 };
 
@@ -229,20 +229,7 @@ fn declaration(
             interfaces,
             traits,
             abstract_methods,
-            documented_methods: doc_comment(node, source)
-                .into_iter()
-                .flat_map(str::lines)
-                .filter_map(|line| {
-                    let tag = line
-                        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '/' || ch == '*')
-                        .strip_prefix("@method")?;
-                    if !tag.starts_with(char::is_whitespace) {
-                        return None;
-                    }
-                    let name = tag.split_once('(')?.0.split_whitespace().last()?;
-                    Some(name.to_ascii_lowercase())
-                })
-                .collect(),
+            documented_methods: documented_methods(node, source),
         },
     );
     let api = tag(node, source, "@api");

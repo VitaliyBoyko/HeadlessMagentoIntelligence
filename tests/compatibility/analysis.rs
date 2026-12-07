@@ -26,13 +26,19 @@ fn snapshot_with_removed_fields(state: &Path, root: &Path, version: &str, remove
         r"\Magento\Demo\Implementation::extra()",
         r"\Magento\Demo\Unusual",
     ];
-    let removed = [r"\Magento\Demo\Gone", r"\Magento\Demo\Base::removed()"];
+    let removed = [
+        r"\Magento\Demo\Gone",
+        r"\Magento\Demo\Base::removed()",
+        r"\Magento\Demo\Contract::OLD",
+    ];
     let mut existence = core.to_vec();
     let mut api = vec![core[0], core[1], core[6], core[9]];
     let mut deprecation = Vec::new();
     if version == CURRENT {
         existence.extend(removed);
-        api.extend([core[2], core[3], core[4], removed[0], removed[1]]);
+        api.extend([
+            core[2], core[3], core[4], removed[0], removed[1], removed[2],
+        ]);
     } else {
         deprecation.extend([core[2], core[3], core[4]]);
     }
@@ -734,4 +740,162 @@ foreach ([[new Replacement()]] as $key => [$item]) {
         .map(|f| f["line"].as_u64().unwrap())
         .collect();
     assert_eq!(lines, vec![11], "{result}");
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_dependency_directory_preserves_direct_core_findings() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let file = format!("{MODULE}/Direct.php");
+    write_file(
+        root.path(),
+        &file,
+        r"<?php
+function check(\Magento\Demo\Base $base) { $base->removed(); }
+",
+    );
+    let volume = root.path().join(".docker/mysql");
+    fs::create_dir_all(&volume).unwrap();
+    let permissions = fs::metadata(&volume).unwrap().permissions();
+    fs::set_permissions(&volume, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&volume).is_ok() {
+        fs::set_permissions(&volume, permissions).unwrap();
+        return;
+    }
+    for exclusions in [json!([]), json!([".docker/mysql"])] {
+        let run = call(
+            &mut server,
+            json!({"mode":"analyze","targetVersion":TARGET,
+            "path":file,"excludedPaths":exclusions}),
+            false,
+        );
+        let result = finish(&mut server, run, 500);
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["processedFiles"], 1);
+        assert_eq!(result["findings"][0]["code"], 1410);
+        assert_eq!(result["scope"]["dependencyResolution"]["complete"], false);
+        assert_eq!(
+            result["scope"]["dependencyResolution"]["skippedPaths"],
+            json!([".docker/mysql"])
+        );
+    }
+    fs::set_permissions(&volume, permissions).unwrap();
+    let run = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"path":file}),
+        false,
+    );
+    let result = finish(&mut server, run, 500);
+    assert_eq!(result["scope"]["dependencyResolution"]["complete"], true);
+    assert_eq!(result["findings"][0]["code"], 1410);
+}
+
+#[test]
+fn enum_members_resolve_interface_constants_and_trait_methods() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let file = format!("{MODULE}/Choices.php");
+    write_file(
+        root.path(),
+        &file,
+        r"<?php
+namespace Acme\Example;
+trait ChoiceMethods {
+    public function check() { return self::OLD; }
+}
+enum Choice implements \Magento\Demo\Contract {
+    use ChoiceMethods;
+    case First;
+    const LOCAL = true;
+    public function read() { return self::First; }
+    public function inherited() { return self::OLD; }
+}
+function check(Choice $choice) {
+    $choice->check();
+    Choice::OLD;
+    Choice::LOCAL;
+    Choice::First;
+}
+",
+    );
+    let run = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"path":file}),
+        false,
+    );
+    let result = finish(&mut server, run, 500);
+    let matches: Vec<_> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["line"].as_u64().unwrap(),
+                finding["code"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(matches, vec![(11, 1214), (15, 1214)], "{result}");
+}
+
+#[test]
+fn custom_interface_contract_checks_observed_implementations() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let file = format!("{MODULE}/Contracts.php");
+    write_file(
+        root.path(),
+        &file,
+        r"<?php
+namespace Acme\Example;
+interface Intermediate extends \Magento\Demo\Contract {}
+interface CustomContract extends Intermediate {}
+class CustomImplementation extends \Magento\Demo\Implementation implements CustomContract {}
+/** @method void extra() */
+interface Documented extends Intermediate {}
+class DocumentedImplementation extends \Magento\Demo\Implementation implements Documented {}
+interface Unused extends Intermediate {}
+interface Declared extends Intermediate { public function extra(); }
+class DeclaredImplementation extends \Magento\Demo\Implementation implements Declared {}
+function custom(CustomContract $contract) { $contract->extra(); }
+function direct(\Magento\Demo\Contract $contract) { $contract->extra(); }
+function documented(Documented $contract) { $contract->extra(); }
+function unused(Unused $contract) { $contract->extra(); }
+function declared(Declared $contract) { $contract->extra(); }
+",
+    );
+    let run = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"path":file}),
+        false,
+    );
+    let result = finish(&mut server, run, 500);
+    let contracts: Vec<_> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["code"] == 1449)
+        .map(|finding| finding["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(contracts, vec![12, 13], "{result}");
+    assert!(
+        result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == 1449
+                && finding["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r"\Acme\Example\CustomContract"))
+    );
 }

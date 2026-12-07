@@ -18,6 +18,33 @@ use crate::compatibility::Failure;
 const MAX_FILES: usize = 10_000;
 const MAX_DEPENDENCY_FILES: usize = 250_000;
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DependencyCoverage {
+    skipped_count: usize,
+    skipped_paths: BTreeSet<String>,
+}
+
+impl DependencyCoverage {
+    fn skip(&mut self, project: &Path, path: &Path) {
+        self.skipped_count += 1;
+        if let Ok(relative) = discovery::relative(project, path) {
+            self.skipped_paths.insert(relative);
+            if self.skipped_paths.len() > 20 {
+                self.skipped_paths.pop_last();
+            }
+        }
+    }
+
+    pub(super) fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "complete":self.skipped_count == 0,
+            "skippedCount":self.skipped_count,
+            "skippedPaths":self.skipped_paths,
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Scope {
@@ -293,7 +320,11 @@ impl Scope {
         Ok(files)
     }
 
-    pub(super) fn symbol_sources(&self, cancelled: &dyn Fn() -> bool) -> Result<BTreeSet<PathBuf>> {
+    pub(super) fn symbol_sources(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        coverage: &mut DependencyCoverage,
+    ) -> Result<BTreeSet<PathBuf>> {
         // Scan exclusions govern finding locations. Declarations outside those paths
         // can still determine which member a selected file uses.
         let mut sources = BTreeSet::new();
@@ -313,10 +344,20 @@ impl Scope {
             {
                 continue;
             }
-            for entry in fs::read_dir(dir)? {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                coverage.skip(&self.project, &dir);
+                continue;
+            };
+            for entry in entries {
                 ensure!(!cancelled(), "Analysis cancelled.");
-                let entry = entry?;
-                let kind = entry.file_type()?;
+                let Ok(entry) = entry else {
+                    coverage.skip(&self.project, &dir);
+                    continue;
+                };
+                let Ok(kind) = entry.file_type() else {
+                    coverage.skip(&self.project, &entry.path());
+                    continue;
+                };
                 if matches!(entry.file_name().to_str(), Some(".git" | "node_modules")) {
                     continue;
                 }
@@ -343,6 +384,10 @@ impl Scope {
             }
         }
         Ok(sources)
+    }
+
+    pub(super) fn skip_dependency(&self, path: &Path, coverage: &mut DependencyCoverage) {
+        coverage.skip(&self.project, path);
     }
 
     fn walk(
