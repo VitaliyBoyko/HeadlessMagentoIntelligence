@@ -12,8 +12,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    cli_environment, diagnostics, exclusions, inspect, magerun, maintenance, project::Project,
-    skills,
+    cli_environment, compatibility, diagnostics, exclusions, inspect, magerun, maintenance,
+    project::Project, skills,
 };
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -23,6 +23,7 @@ const MAX_QUEUED_MESSAGES: usize = MAX_QUEUED_REQUESTS * 2;
 
 #[derive(Clone, Copy)]
 enum Tool {
+    Compatibility,
     Configure,
     ConfigureExclusions,
     DescribeCliEnvironment,
@@ -36,7 +37,8 @@ enum Tool {
     Skills,
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
+    Tool::Compatibility,
     Tool::Configure,
     Tool::ConfigureExclusions,
     Tool::DescribeCliEnvironment,
@@ -53,6 +55,7 @@ const TOOLS: [Tool; 11] = [
 impl Tool {
     fn name(self) -> &'static str {
         match self {
+            Self::Compatibility => compatibility::NAME,
             Self::Configure => "configure_magento_project",
             Self::ConfigureExclusions => "configure_magento_indexing_exclusions",
             Self::GetExclusions => "get_magento_indexing_exclusions",
@@ -69,6 +72,7 @@ impl Tool {
 
     fn details(self) -> (&'static str, Value, &'static [&'static str]) {
         match self {
+            Self::Compatibility => (compatibility::DESCRIPTION, compatibility::properties(), &[]),
             Self::Configure => (
                 "Read or persist Magento project settings. Use status to read settings and configure to update enabled, magentoPath, cliToolCandidates, or excludeGeneratedFiles. Paths belong to the opened project. Settings survive tool calls and engine restarts.",
                 json!({"action":{"type":"string"}, "magentoPath":{"type":"string"},
@@ -157,6 +161,7 @@ impl Tool {
     fn call(self, server: &mut Server, args: &Value, cancelled: &Cancellation) -> String {
         let project = &mut server.project;
         match self {
+            Self::Compatibility => unreachable!("compatibility renders its own tool result"),
             Self::Configure => project.configure(args).to_string(),
             Self::ConfigureExclusions => exclusions::configure(project, args, cancelled),
             Self::GetExclusions => exclusions::status(project),
@@ -206,6 +211,7 @@ struct Server {
     initialized: bool,
     magerun: magerun::Service,
     maintenance: maintenance::Service,
+    compatibility: compatibility::Service,
 }
 
 impl Server {
@@ -265,8 +271,14 @@ impl Server {
         let args = params.get("arguments").unwrap_or(&empty);
         let tool = TOOLS
             .into_iter()
-            .find(|tool| tool.name() == name && args.is_object())
+            .find(|tool| {
+                tool.name() == name && (args.is_object() || matches!(tool, Tool::Compatibility))
+            })
             .ok_or((-32602, "Unknown tool or invalid arguments".into()))?;
+        if matches!(tool, Tool::Compatibility) {
+            let (body, is_error) = self.compatibility.execute(&self.project, args, cancelled);
+            return Ok(tool_result(&body, is_error));
+        }
         let (_, properties, required) = tool.details();
         let args_object = args.as_object().expect("tool arguments are an object");
         if required
@@ -350,6 +362,7 @@ pub fn serve(
         initialized: false,
         magerun: magerun::Service::default(),
         maintenance: maintenance::Service::default(),
+        compatibility: compatibility::Service::default(),
     };
     let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_MESSAGES);
     let queued = Arc::new(AtomicUsize::new(0));

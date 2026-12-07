@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `plugins_for_method`, `observers_for_event`, `layout_entities`, `ui_component`, `ui_template`, `acl_or_menu`, and `js_config`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
+The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `plugins_for_method`, `observers_for_event`, `layout_entities`, `ui_component`, `ui_template`, `acl_or_menu`, and `js_config`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, `magento_skills`, and `magento_compatibility` over MCP stdio. Inspection queries use an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -57,6 +57,14 @@ Call `magento_magerun` with `{"mode":"status"}` to see the selected runtime and 
 Call `magento_maintenance` in the default `check` mode with paths relative to Magento, including deletions, to get file evidence for Composer, Cloud patches, database setup, and caches. Use `verify` to run bounded diagnostics in the selected runtime, and pass `devMode: "no-dev"` to compare a production Composer installation. Corrective commands are returned as suggestions.
 
 Call `get_magento_indexing_exclusions` to see effective exclusions and pending index refresh. Use `configure_magento_indexing_exclusions` with `{"action":"preview","additionalPaths":[".runtime"]}` to inspect proposed changes. Apply or update saves the policy and reconciles the index. Reset clears managed exclusions until you apply a policy again. The index enforces its source roots independently of these settings.
+
+## Prepare Magento upgrade data
+
+Call `magento_compatibility` with `mode: "status"` to read the installed Magento release from the configured root's `composer.lock`. Use `mode: "upgrade"` with a project-relative `path` or exact `moduleName`. Supply `targetVersion` for an exact release or omit it to select the next published stable feature release.
+
+Follow `nextCall` to prepare missing versions and poll preparation by `runId`. Preparation reads the official Magento Open Source tag archive and saves the PHP symbol snapshot and terminal preparation report in the server state directory. Use `mode: "cancel"` with the run ID to cancel an active preparation. Set `MAGENTO_COMPATIBILITY_RELEASES_URL` in the server environment to use a GitHub-compatible release catalog.
+
+This release workflow ends at `readiness.releaseDataReady`. Compatibility scans and findings are tracked in [issue #12](https://github.com/VitaliyBoyko/HeadlessMagentoIntelligence/issues/12).
 
 ## Regression tests
 

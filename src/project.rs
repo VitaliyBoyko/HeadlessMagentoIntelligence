@@ -132,6 +132,10 @@ impl Project {
         Ok(settings)
     }
 
+    pub(crate) fn compatibility_store(&self) -> PathBuf {
+        self.state.join("compatibility-v1").join(&self.identity)
+    }
+
     pub(crate) fn index_database(&self, root: &Path) -> Result<PathBuf> {
         let root_key = format!(
             "{:x}",

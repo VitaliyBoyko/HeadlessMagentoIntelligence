@@ -1,5 +1,6 @@
 mod acl_menu;
 mod cli_environment;
+mod compatibility;
 mod dependencies;
 mod di;
 mod diagnostics;
