@@ -8343,6 +8343,7 @@ class PluginC { public function aroundSave() {} }
 mod compatibility {
     use super::*;
     const TOOL: &str = "magento_compatibility";
+    mod analysis;
 
     fn call(server: &mut Mcp, arguments: Value, is_error: bool) -> Value {
         let reply = server.request("tools/call", json!({"name":TOOL,"arguments":arguments}));

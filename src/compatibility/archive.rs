@@ -18,7 +18,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const SNAPSHOT_VERSION: u32 = 2;
+pub(super) const SNAPSHOT_VERSION: u32 = 3;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,7 +43,7 @@ pub(super) struct Snapshot {
     pub source_url: String,
     pub summary: Summary,
     #[serde(flatten)]
-    symbols: Surface,
+    pub symbols: Surface,
 }
 
 impl Snapshot {
@@ -85,6 +85,23 @@ impl Snapshot {
                     .existence
                     .iter()
                     .all(|symbol| symbol.starts_with("\\Magento\\"))
+                && self.symbols.types.len()
+                    == self
+                        .symbols
+                        .existence
+                        .iter()
+                        .filter(|name| !name.contains("::"))
+                        .count()
+                && self.symbols.types.iter().all(|(name, ty)| {
+                    !name.contains("::")
+                        && self.symbols.existence.contains(name)
+                        && ty.parents.len() <= 256
+                        && ty.parents.iter().all(|parent| {
+                            parent.starts_with('\\')
+                                && parent.len() <= 1024
+                                && !parent.contains("::")
+                        })
+                })
                 && !self.symbols.api.is_empty()
                 && self.symbols.api.is_subset(&self.symbols.existence)
                 && self.symbols.deprecation.is_subset(&self.symbols.existence),

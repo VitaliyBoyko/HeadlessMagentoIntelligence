@@ -1,0 +1,541 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+const MODULE: &str = "src/app/code/Acme/Example";
+const CURRENT: &str = "2.4.8";
+const TARGET: &str = "2.4.9";
+
+fn snapshot(state: &Path, root: &Path, version: &str) {
+    let identity = Sha256::digest(root.canonicalize().unwrap().to_string_lossy().as_bytes());
+    let path = state.join(format!(
+        "compatibility-v1/{identity:x}/releases/{version}.json"
+    ));
+    let core = [
+        r"\Magento\Framework\AppInterface",
+        r"\Magento\Demo\Base",
+        r"\Magento\Demo\Base::OLD",
+        r"\Magento\Demo\Base::$field",
+        r"\Magento\Demo\Base::run()",
+        r"\Magento\Demo\Internal",
+        r"\Magento\Demo\Contract",
+        r"\Magento\Demo\Implementation",
+        r"\Magento\Demo\Implementation::extra()",
+        r"\Magento\Demo\Unusual",
+    ];
+    let removed = [r"\Magento\Demo\Gone", r"\Magento\Demo\Base::removed()"];
+    let mut existence = core.to_vec();
+    let mut api = vec![core[0], core[1], core[6], core[9]];
+    let mut deprecation = Vec::new();
+    if version == CURRENT {
+        existence.extend(removed);
+        api.extend([core[2], core[3], core[4], removed[0], removed[1]]);
+    } else {
+        deprecation.extend([core[2], core[3], core[4]]);
+    }
+    let mut types = serde_json::Map::new();
+    for &name in &existence {
+        if !name.contains("::") {
+            types.insert(
+                name.into(),
+                json!({"interface":name == core[0] || name == core[6] || name == core[9],
+                "parents":if name == core[7] { vec![core[6]] } else { Vec::new() }}),
+            );
+        }
+    }
+    write_file(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        json!({
+            "schemaVersion":3,"version":version,"sourceUrl":format!("https://codeload.github.com/magento/magento2/zip/refs/tags/{version}"),
+            "summary":{"archiveSha256":"a".repeat(64),"processedFiles":10,
+                "symbolCounts":{"existence":existence.len(),"api":api.len(),"deprecation":deprecation.len()}},
+            "existence":existence,"api":api,"deprecation":deprecation,
+            "types":types
+        }).to_string(),
+    );
+}
+
+fn setup() -> (TempDir, TempDir, Mcp) {
+    let root = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    write_module(root.path(), MODULE, "Acme_Example");
+    write_file(
+        root.path(),
+        "src/composer.lock",
+        r#"{"packages":[{"name":"magento/product-community-edition","version":"2.4.8"}]}"#,
+    );
+    let mut server = Mcp::start(root.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    (root, state, server)
+}
+
+fn finish(server: &mut Mcp, mut response: Value, limit: u64) -> Value {
+    for _ in 0..500 {
+        if response["state"] != "running" {
+            return response;
+        }
+        let mut next = response["nextCall"]["arguments"].clone();
+        next["limit"] = json!(limit);
+        response = call(server, next, false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("analysis did not finish: {response}");
+}
+
+fn finish_failed(server: &mut Mcp, first: &Value) -> Value {
+    let args = &first["nextCall"]["arguments"];
+    assert_eq!(args["mode"], "results");
+    for _ in 0..500 {
+        let reply = server.request("tools/call", json!({"name":TOOL,"arguments":args}));
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        if body["state"] != "running" {
+            assert_eq!(body["state"], "failed", "{body}");
+            assert_eq!(body["error"]["code"], "analysis_failed");
+            assert_eq!(reply["result"]["isError"], true);
+            return body;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("analysis did not report the expected failure");
+}
+
+#[test]
+fn guided_analysis_requires_coverage_and_preserves_its_scope() {
+    let (root, state, mut server) = setup();
+    let mut request = json!({"mode":"analyze","targetVersion":TARGET,"moduleName":"Acme_Example",
+        "ignoreCurrentVersion":true,"explainSuppressed":true,"minimumSeverity":"critical","excludedPaths":[]});
+    let blocked = call(&mut server, request.clone(), true);
+    assert_eq!(blocked["state"], "blocked");
+    assert_eq!(blocked["error"]["code"], "coverage_required");
+    assert_eq!(
+        blocked["readiness"]["missingVersions"],
+        json!([CURRENT, TARGET])
+    );
+    let next = &blocked["nextCall"]["arguments"];
+    assert_eq!(next["mode"], "prepare");
+    assert_eq!(next["targetVersion"], CURRENT);
+    assert_eq!(next["analysisTargetVersion"], TARGET);
+    assert_eq!(next["moduleName"], "Acme_Example");
+    assert_eq!(next["explainSuppressed"], true);
+
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    request["mode"] = json!("upgrade");
+    let ready = call(&mut server, request, false);
+    assert_eq!(ready["readiness"]["ready"], true);
+    let next = &ready["nextCall"]["arguments"];
+    assert_eq!(next["mode"], "analyze");
+    assert_eq!(next["currentVersion"], CURRENT);
+    assert_eq!(next["targetVersion"], TARGET);
+    assert_eq!(next["minimumSeverity"], "critical");
+}
+
+#[test]
+fn analysis_emits_legacy_rules_for_saved_source_and_counts_suppression() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Model.php"),
+        r#"<?php
+namespace Acme\Example;
+use Magento\Demo\{Base as ParentType, Gone, Unusual, Internal};
+class Model extends ParentType implements Unusual {
+    const OLD = 2;
+    public $field;
+    public function demo(ParentType $service, Gone $legacy, \Magento\Demo\Contract $contract) {
+        $service->removed();
+        $service->run();
+        $contract->extra();
+        return new Internal();
+    }
+}
+"#,
+    );
+    write_file(
+        root.path(),
+        &format!("{MODULE}/etc/di.xml"),
+        r#"<config>
+    <type name="Magento\Demo\Gone"/>
+    <argument>Magento\Demo\Base::OLD</argument>
+    <method>Magento\Demo\Base::removed()</method>
+</config>"#,
+    );
+    write_file(
+        root.path(),
+        &format!("{MODULE}/view/frontend/templates/page.phtml"),
+        r#"<div><?= \Magento\Demo\Base::removed() ?></div>"#,
+    );
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Test/page.html"),
+        r#"<div><?= \Magento\Demo\Base::OLD ?></div>"#,
+    );
+    let params = json!({"mode":"analyze","targetVersion":TARGET,"moduleName":"Acme_Example","excludedPaths":[]});
+    let first = call(&mut server, params.clone(), false);
+    let all = finish(&mut server, first, 500);
+    assert_eq!(all["state"], "completed", "{all}");
+    assert_eq!(all["paths"], json!([MODULE]));
+    assert_eq!(
+        all["scope"]["fileTypeCounts"],
+        json!({"php":1,"xml":2,"phtml":1,"html":1})
+    );
+    assert_eq!(all["scope"]["testFiles"], 1);
+    assert_eq!(all["summary"]["modules"], 1);
+    assert_eq!(all["analysisIdentity"]["target"]["version"], TARGET);
+    let findings = all["findings"].as_array().unwrap();
+    for (suffix, line, code) in [
+        ("Model.php", 3, 1112),
+        ("Model.php", 5, 1225),
+        ("Model.php", 6, 1525),
+        ("Model.php", 8, 1410),
+        ("Model.php", 9, 1429),
+        ("Model.php", 10, 1449),
+        ("Model.php", 11, 1124),
+        ("di.xml", 2, 1110),
+        ("di.xml", 3, 1234),
+        ("di.xml", 4, 1410),
+        ("page.phtml", 1, 1410),
+        ("page.html", 1, 1224),
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["filePath"].as_str().unwrap().ends_with(suffix)
+                    && f["line"] == line
+                    && f["column"].as_u64().unwrap() > 0
+                    && f["code"] == code),
+            "missing {suffix}:{line} / {code}: {findings:?}"
+        );
+    }
+    let mut delta = params;
+    delta["ignoreCurrentVersion"] = json!(true);
+    delta["explainSuppressed"] = json!(true);
+    delta["excludedPaths"] = json!([format!("{MODULE}/Test")]);
+    let first = call(&mut server, delta, false);
+    let changes = finish(&mut server, first, 500);
+    assert_eq!(changes["findingsScope"], "upgrade_changes");
+    assert_eq!(changes["scope"]["testFiles"], 0);
+    assert_eq!(changes["suppression"]["byRule"]["1122"], 1);
+    assert_eq!(changes["suppression"]["byRule"]["1124"], 1);
+    assert_eq!(changes["suppression"]["byRule"]["1449"], 1);
+    assert_eq!(changes["suppression"]["bySeverity"]["error"], 3);
+    assert!(
+        changes["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == 1410)
+    );
+}
+
+#[test]
+fn finished_pages_survive_restart_and_validate_pagination() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Removed.php"),
+        r"<?php
+use Magento\Demo\Gone;
+new Gone();
+",
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/Removed.php"),"minimumSeverity":"critical"}),
+        false,
+    );
+    let result = finish(&mut server, first, 1);
+    assert_eq!(result["state"], "completed");
+    let run = &result["runId"];
+    let page = call(
+        &mut server,
+        json!({"mode":"results","runId":run,"limit":"1"}),
+        false,
+    );
+    assert_eq!(page["hasMore"], true);
+    assert_eq!(page["nextOffset"], 1);
+    assert_eq!(page["summary"]["totalIssues"], 2);
+    assert_eq!(page["findings"][0]["code"], 1112);
+    assert!(page["report"].is_object());
+    let next = page["nextCall"]["arguments"].clone();
+    drop(server);
+    let mut server = Mcp::start(root.path(), state.path());
+    server.initialize();
+    let page2 = call(&mut server, next, false);
+    assert_eq!(page2["analysisIdentity"], page["analysisIdentity"]);
+    assert_eq!(page2["findings"][0]["code"], 1110);
+    assert_eq!(page2["hasMore"], false);
+    assert_eq!(page2["nextCall"], Value::Null);
+    for (key, value) in [("limit", json!(501)), ("offset", json!(-1))] {
+        let mut args = json!({"mode":"results","runId":run});
+        args[key] = value;
+        assert_eq!(call(&mut server, args, true)["error"]["parameter"], key);
+    }
+}
+
+#[test]
+fn analysis_validates_path_scope_and_reports_parse_errors() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(root.path(), &format!("{MODULE}/bad.txt"), "unsupported");
+    write_file(
+        root.path(),
+        &format!("{MODULE}/etc/di.xml"),
+        "<config><type",
+    );
+    for (scope, key) in [
+        (json!({}), "path"),
+        (json!({"moduleName":"Acme_Example","path":MODULE}), "path"),
+        (json!({"moduleName":"Unknown_Foo"}), "moduleName"),
+        (json!({"path":format!("{MODULE}/bad.txt")}), "path"),
+        (json!({"path":"../outside"}), "path"),
+    ] {
+        let mut params = scope;
+        params["mode"] = json!("analyze");
+        params["targetVersion"] = json!(TARGET);
+        assert_eq!(call(&mut server, params, true)["error"]["parameter"], key);
+    }
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/etc/di.xml")}),
+        false,
+    );
+    let failure = finish_failed(&mut server, &first);
+    assert!(
+        failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("di.xml")
+    );
+}
+
+#[test]
+fn template_receivers_follow_local_inheritance_and_explicit_contracts() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/ParentType.php"),
+        r"<?php
+namespace Acme\Example;
+class ParentType extends \Magento\Demo\Base {}
+class Child extends ParentType {}
+class Override extends ParentType { public function removed() {} }
+",
+    );
+    write_file(
+        root.path(),
+        &format!("{MODULE}/view/frontend/templates/card.phtml"),
+        r"<?php
+/** @var \Acme\Example\Child<\Magento\Demo\Unusual> $service */
+/** @var \Acme\Example\Override $overridden */
+?>
+<?= $service->removed() ?>
+<?= $overridden->removed() ?>
+<?= $service->$dynamic() ?>
+",
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/view/frontend/templates/card.phtml")}),
+        false,
+    );
+    let result = finish(&mut server, first, 500);
+    let findings = result["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{result}");
+    assert_eq!(findings[0]["line"], 5);
+    assert_eq!(findings[0]["code"], 1410);
+    assert!(
+        findings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains(r"\Magento\Demo\Base::removed()")
+    );
+    assert_eq!(result["processedFiles"], 1);
+}
+
+#[test]
+fn project_scope_checks_custom_components_and_an_explicit_bundled_module() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let bundled = "src/vendor/magento/module-bundled";
+    write_module(root.path(), bundled, "Magento_Bundled");
+    write_file(
+        root.path(),
+        &format!("{bundled}/etc/di.xml"),
+        r#"<config><type name="Magento\Demo\Gone"/></config>"#,
+    );
+    let theme = "src/app/design/frontend/Custom/Shop";
+    write_file(
+        root.path(),
+        &format!("{theme}/theme.xml"),
+        "<theme><title>Shop</title></theme>",
+    );
+    write_file(
+        root.path(),
+        &format!("{theme}/Magento_Catalog/layout/default.xml"),
+        r#"<page><block class="Magento\Demo\Gone"/></page>"#,
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"path":"."}),
+        false,
+    );
+    let broad = finish(&mut server, first, 500);
+    assert_eq!(broad["summary"]["modules"], 1, "{broad}");
+    assert_eq!(broad["summary"]["themes"], 1);
+    assert_eq!(broad["summary"]["totalIssues"], 1);
+    assert_eq!(
+        broad["findings"][0]["filePath"],
+        format!("{theme}/Magento_Catalog/layout/default.xml")
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"moduleName":"Magento_Bundled"}),
+        false,
+    );
+    let direct = finish(&mut server, first, 500);
+    assert_eq!(direct["summary"]["totalIssues"], 1);
+    assert_eq!(
+        direct["findings"][0]["filePath"],
+        format!("{bundled}/etc/di.xml")
+    );
+}
+
+#[test]
+fn php_receivers_keep_types_in_closures_and_drop_uncertain_assignments() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    write_file(
+        root.path(),
+        &format!("{MODULE}/Types.php"),
+        r#"<?php
+namespace Acme\Example {
+    use Magento\Demo\Base;
+    use Magento\Demo\Contract;
+    use Magento\Demo\Unusual;
+    interface CustomContract extends Contract, Unusual {}
+    class Example extends Base {
+        /** @var Base */
+        private $documented;
+        public function __construct(readonly Base $service) {}
+        public function test(?Base $argument) {
+            $this->service->removed();
+            $this->documented->removed();
+            $this->removed();
+            $argument?->removed();
+            $value = new Base();
+            $lambda = fn() => $value->removed();
+            $closure = function () use ($value) { $value->removed(); };
+            (new Base())->removed();
+            $value = clone $this;
+            $value->removed();
+            $value = new Base();
+            if ($argument instanceof Base) { $value = new \stdClass(); }
+            $value->removed();
+            try { throw new \RuntimeException(); } catch (Base $failure) { $failure->removed(); }
+            $this->field;
+            Base::$field;
+            Base::class;
+        }
+    }
+    /** @param Base<Contract|Unusual> $service */
+    function documented($service) { $service->removed(); }
+}
+"#,
+    );
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":format!("{MODULE}/Types.php")}),
+        false,
+    );
+    let result = finish(&mut server, first, 500);
+    assert_eq!(result["state"], "completed", "{result}");
+    let findings = result["findings"].as_array().unwrap();
+    let lines: Vec<_> = findings
+        .iter()
+        .filter(|f| f["code"] == 1410)
+        .map(|f| f["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, vec![12, 13, 14, 15, 17, 18, 19, 25, 32], "{result}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["line"] == 26 && f["code"] == 1524)
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["line"] == 27 && f["code"] == 1524)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analysis_exclusions_cover_an_alias_and_its_target() {
+    let (root, state, mut server) = setup();
+    for version in [CURRENT, TARGET] {
+        snapshot(state.path(), root.path(), version);
+    }
+    let file = format!("{MODULE}/etc/di.xml");
+    write_file(
+        root.path(),
+        &file,
+        "<config>\r  <type name=\"Magento\\Demo\\Gone\"/>\r</config>",
+    );
+    let alias = "linked-configuration";
+    std::os::unix::fs::symlink(
+        root.path().join(format!("{MODULE}/etc")),
+        root.path().join(alias),
+    )
+    .unwrap();
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,"path":file}),
+        false,
+    );
+    let direct = finish(&mut server, first, 500);
+    assert_eq!(direct["findings"][0]["line"], 2);
+    assert_eq!(direct["findings"][0]["column"], 15);
+    let first = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "moduleName":"Acme_Example","excludedPaths":[alias]}),
+        false,
+    );
+    let empty = finish_failed(&mut server, &first);
+    assert!(
+        empty["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No supported")
+    );
+    let excluded = call(
+        &mut server,
+        json!({"mode":"analyze","targetVersion":TARGET,
+        "path":file,"excludedPaths":[alias]}),
+        true,
+    );
+    assert_eq!(excluded["error"]["parameter"], "path");
+}

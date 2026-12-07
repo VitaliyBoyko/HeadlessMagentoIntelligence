@@ -149,6 +149,16 @@ fn region<'a>(
 }
 
 pub(crate) fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<String, String>) {
+    visit_imports(node, source, |_, alias, name| {
+        aliases.insert(alias.to_ascii_lowercase(), name);
+    });
+}
+
+pub(crate) fn visit_imports<'a>(
+    node: Node<'a>,
+    source: &'a str,
+    mut visit: impl FnMut(Node<'a>, &'a str, String),
+) {
     if node.child_by_field_name("type").is_some() {
         return;
     }
@@ -164,12 +174,12 @@ pub(crate) fn imports(node: Node<'_>, source: &str, aliases: &mut BTreeMap<Strin
         let Some(name) = children(clause).find(|child| name_node(*child)) else {
             continue;
         };
-        let name = contents(name, source).trim_start_matches('\\');
+        let text = contents(name, source).trim_start_matches('\\');
         let alias = clause
             .child_by_field_name("alias")
             .map(|name| contents(name, source))
-            .unwrap_or_else(|| name.rsplit('\\').next().unwrap_or(name));
-        aliases.insert(alias.to_ascii_lowercase(), qualify(prefix, name));
+            .unwrap_or_else(|| text.rsplit('\\').next().unwrap_or(text));
+        visit(name, alias, qualify(prefix, text));
     }
 }
 
@@ -185,7 +195,7 @@ fn qualify(namespace: &str, name: &str) -> String {
     }
 }
 
-fn expand(name: &str, namespace: &str, aliases: &BTreeMap<String, String>) -> String {
+pub(crate) fn expand(name: &str, namespace: &str, aliases: &BTreeMap<String, String>) -> String {
     if let Some(absolute) = name.strip_prefix('\\') {
         return absolute.to_owned();
     }
