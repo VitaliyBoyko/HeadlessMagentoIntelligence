@@ -34,6 +34,7 @@ mod ui_template;
 use self::refresh::Refresh;
 
 const SCHEMA_VERSION: i64 = 1;
+pub(crate) const INITIAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ModuleMatch {
@@ -113,6 +114,7 @@ pub struct Index {
     watch_scope: Arc<RwLock<Arc<WatchScope>>>,
     next_poll: Instant,
     policy: Policy,
+    initial_refresh_complete: bool,
     php_current: bool,
     _writer: File,
 }
@@ -260,6 +262,7 @@ impl Index {
             watch_scope,
             next_poll: Instant::now(),
             policy: Policy::default(),
+            initial_refresh_complete: false,
             php_current: false,
             _writer: writer,
         })
@@ -293,14 +296,22 @@ impl Index {
         self.ensure_current(timeout, false)
     }
 
-    pub(crate) fn ensure_php_fresh(&mut self, timeout: Duration) -> Result<bool> {
-        if !self.php_current {
+    pub(crate) fn ensure_inspection_fresh(&mut self, php: bool) -> Result<bool> {
+        if php && !self.php_current {
             self.refresh
                 .lock()
                 .expect("refresh state lock")
                 .invalidate()?;
         }
-        self.ensure_current(timeout, true)
+        self.ensure_current(self.inspection_refresh_timeout(php), php)
+    }
+
+    fn inspection_refresh_timeout(&self, php: bool) -> Duration {
+        if self.initial_refresh_complete {
+            Duration::from_secs(if php { 20 } else { 5 })
+        } else {
+            INITIAL_REFRESH_TIMEOUT
+        }
     }
 
     fn ensure_current(&mut self, timeout: Duration, php: bool) -> Result<bool> {
@@ -325,6 +336,7 @@ impl Index {
         loop {
             let dirty = self.refresh.lock().expect("refresh state lock").start()?;
             if !dirty {
+                self.initial_refresh_complete = true;
                 return Ok(true);
             }
             match self.reconcile(started, timeout, php) {
@@ -767,6 +779,44 @@ mod tests {
         assert!(!Index::has_committed_scope(&database, &fingerprint).unwrap());
         assert!(writer.refresh(Duration::from_secs(5)).unwrap());
         assert!(Index::has_committed_scope(&database, &fingerprint).unwrap());
+    }
+
+    #[test]
+    fn inspection_keeps_the_setup_budget_until_the_session_has_a_snapshot() {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let database = state.path().join("index.sqlite3");
+        let open = || Index::open(project.path(), project.path(), &database).unwrap();
+        let mut index = open();
+        let setup_budget = Duration::from_secs(30);
+        assert_eq!(index.inspection_refresh_timeout(false), setup_budget);
+        assert_eq!(index.inspection_refresh_timeout(true), setup_budget);
+
+        assert!(!index.refresh(Duration::ZERO).unwrap());
+        assert_eq!(index.inspection_refresh_timeout(false), setup_budget);
+        assert!(index.ensure_inspection_fresh(false).unwrap());
+        assert_eq!(
+            index.inspection_refresh_timeout(false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            index.inspection_refresh_timeout(true),
+            Duration::from_secs(20)
+        );
+        assert!(!index.refresh(Duration::ZERO).unwrap());
+        assert_eq!(
+            index.inspection_refresh_timeout(false),
+            Duration::from_secs(5)
+        );
+
+        drop(index);
+        let mut reopened = open();
+        assert_eq!(reopened.inspection_refresh_timeout(false), setup_budget);
+        assert!(reopened.ensure_inspection_fresh(false).unwrap());
+        assert_eq!(
+            reopened.inspection_refresh_timeout(false),
+            Duration::from_secs(5)
+        );
     }
 
     #[cfg(unix)]

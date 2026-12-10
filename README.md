@@ -71,14 +71,14 @@ The import validates the saved project identity, Magento root, and wrapper paths
 
 ### Verify and configure a preview
 
-After importing settings or configuring the checkout with `configure_magento_project`, run the preview setup with the exact name of a module in the checkout.
+After importing settings or configuring the checkout with `configure_magento_project`, stop any running Rust MCP session for this checkout. A Rust server that has run an indexed query holds the checkout's index lock until the process exits. If your MCP client started the server, close that client session before running setup with the exact name of a module in the checkout.
 
 ```sh
 target/release/magento-intelligence setup-preview \
   --project /path/to/checkout --check-module Magento_Catalog
 ```
 
-The command refreshes the Rust index for the saved Magento root and prints an MCP stdio configuration only after it finds the requested declaration. Add the emitted `magento-hce-preview` entry to your client alongside the legacy `magento-hce` entry. The preview uses absolute executable, project, and state paths.
+The command refreshes the Rust index for the saved Magento root and prints an MCP stdio configuration only after it finds the requested declaration. If you already registered a Rust server for this checkout, replace that registration with the emitted `magento-hce-preview` entry before restarting the client session. Keep any legacy HCE `magento-hce` entry alongside the preview. The preview uses absolute executable, project, and state paths.
 
 ## Analyze Magento upgrades
 

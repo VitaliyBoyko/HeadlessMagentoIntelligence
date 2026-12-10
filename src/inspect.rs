@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -966,12 +965,7 @@ fn ready_index<'a>(
             };
             (status, message)
         })?;
-    let fresh = if php {
-        index.ensure_php_fresh(Duration::from_secs(20))
-    } else {
-        index.ensure_fresh(Duration::from_secs(5))
-    };
-    match fresh {
+    match index.ensure_inspection_fresh(php) {
         Ok(true) => Ok(index),
         Ok(false) => Err(("indexing", INDEXING.into())),
         Err(error) => Err(("unavailable", error.to_string())),

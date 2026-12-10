@@ -2,7 +2,6 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     discovery,
     exclusions::{self, Policy},
-    index::{Index, acquire_lock},
+    index::{INITIAL_REFRESH_TIMEOUT, Index, acquire_lock},
 };
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
@@ -234,8 +233,9 @@ impl Project {
         let root = discovery::resolve_root(&self.path, configured_root)?;
         let index = self.index(&root, exclusions::policy(&settings))?;
         ensure!(
-            index.refresh(Duration::from_secs(30))?,
-            "Magento index did not finish refreshing within 30 seconds."
+            index.refresh(INITIAL_REFRESH_TIMEOUT)?,
+            "Magento index did not finish refreshing within {} seconds.",
+            INITIAL_REFRESH_TIMEOUT.as_secs()
         );
         ensure!(
             index
