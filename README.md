@@ -67,7 +67,7 @@ target/release/magento-intelligence import-legacy-settings \
   --project /path/to/checkout --legacy-workspace /path/to/hce/workspace
 ```
 
-The import validates the saved project identity, Magento root, and wrapper paths. It copies the root, enabled setting, and wrapper list into a new Rust settings file and refuses to replace existing Rust settings. If you use `--state-dir` for the import, use the same directory with `serve`. To verify the setup, start the Rust server, call `get_magento_root_path`, and query a known module with `magento_inspect`.
+The import validates the saved project identity, Magento root, and wrapper paths. It copies the root, enabled setting, and wrapper list into a new Rust settings file and refuses to replace existing Rust settings. A disabled project can retain a missing root inside the checkout. Restore or replace that directory before enabling Magento integration. If you use `--state-dir` for the import, use the same directory with `serve`. To verify the setup, start the Rust server, call `get_magento_root_path`, and query a known module with `magento_inspect`.
 
 ## Analyze Magento upgrades
 

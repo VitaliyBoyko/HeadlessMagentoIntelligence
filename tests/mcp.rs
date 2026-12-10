@@ -1910,6 +1910,131 @@ mod legacy_settings {
     }
 
     #[test]
+    fn preserves_a_missing_disabled_root_until_reenabled() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.join("apps/shop/src");
+        write_module(&root, "app/code/Acme/Example", "Acme_Example");
+        write_legacy_settings(
+            workspace.path(),
+            &project,
+            &json!({
+                "schemaVersion":1, "projectPath":project, "enabled":false,
+                "magentoPath":root, "cliToolCandidates":["tools/php"], "revision":4
+            }),
+        );
+        let moved = project.join("renamed-apps");
+        fs::rename(project.join("apps"), &moved).unwrap();
+
+        let output = import(&project, workspace.path(), state.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut server = Mcp::start(&project, state.path());
+        server.initialize();
+        let status = server.json("configure_magento_project", json!({}));
+        assert_eq!(status["settings"]["enabled"], false);
+        assert_eq!(status["settings"]["magentoPath"], json!(root));
+        assert_eq!(
+            status["settings"]["cliToolCandidates"],
+            json!(["tools/php"])
+        );
+        let enable = json!({"action":"configure","enabled":true});
+        let rejected = server.json("configure_magento_project", enable.clone());
+        assert_eq!(rejected["status"], "invalid_request");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("existing directory")
+        );
+        assert_eq!(server.json("configure_magento_project", json!({})), status);
+
+        fs::rename(&moved, project.join("apps")).unwrap();
+        let enabled = server.json("configure_magento_project", enable);
+        assert_eq!(enabled["settings"]["enabled"], true);
+        assert_eq!(enabled["settings"]["magentoPath"], json!(root));
+        assert_eq!(server.module("Acme_Example")["total"], 1);
+    }
+
+    #[test]
+    fn rejects_disabled_roots_that_leave_the_checkout() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let outside = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("gone"), project.join("escape")).unwrap();
+        for root in [
+            outside.path().join("src"),
+            project.join("../gone/src"),
+            #[cfg(unix)]
+            project.join("escape/src"),
+        ] {
+            write_legacy_settings(
+                workspace.path(),
+                &project,
+                &json!({
+                    "schemaVersion":1, "projectPath":project, "enabled":false,
+                    "magentoPath":root, "cliToolCandidates":["tools/php"], "revision":4
+                }),
+            );
+            let output = import(&project, workspace.path(), state.path());
+            assert!(!output.status.success(), "{}", root.display());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("inside this project"));
+            assert!(!state.path().join("settings").exists());
+        }
+    }
+
+    #[test]
+    fn applies_the_hce_utf16_limit_to_imported_wrapper_paths() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let wrapper = format!(
+            "{}/{}/php",
+            vec!["𐐀".repeat(60); 8].join("/"),
+            "𐐀".repeat(26)
+        );
+        let oversized = format!("{wrapper}x");
+        assert_eq!(wrapper.encode_utf16().count(), 1024);
+        assert!(wrapper.len() > 1024);
+        assert_eq!(oversized.encode_utf16().count(), 1025);
+        write_file(&project, &wrapper, "");
+        write_file(&project, &oversized, "");
+        let mut legacy = json!({
+            "schemaVersion":1, "projectPath":project, "enabled":true,
+            "magentoPath":project, "cliToolCandidates":[oversized], "revision":4
+        });
+        write_legacy_settings(workspace.path(), &project, &legacy);
+        let rejected = import(&project, workspace.path(), state.path());
+        assert!(!rejected.status.success());
+        assert!(!state.path().join("settings").exists());
+
+        legacy["cliToolCandidates"] = json!([wrapper]);
+        write_legacy_settings(workspace.path(), &project, &legacy);
+        let output = import(&project, workspace.path(), state.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut server = Mcp::start(&project, state.path());
+        server.initialize();
+        let status = server.json("configure_magento_project", json!({}));
+        assert_eq!(
+            status["settings"]["cliToolCandidates"],
+            legacy["cliToolCandidates"]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_legacy_settings_before_writing_native_state() {
         let checkout = TempDir::new().unwrap();
         let project = checkout.path().canonicalize().unwrap();

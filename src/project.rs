@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -166,13 +166,26 @@ impl Project {
             .as_deref()
             .map(|path| {
                 ensure!(path.is_absolute(), "Legacy magentoPath must be absolute.");
-                discovery::resolve_root(&self.path, path)
+                if legacy.enabled {
+                    return discovery::resolve_root(&self.path, path);
+                }
+                // A disabled checkout can retain a removed root. Enabling checks it again.
+                ensure!(
+                    !path.as_os_str().as_encoded_bytes().contains(&0)
+                        && !path.components().any(|part| part == Component::ParentDir)
+                        && discovery::prospective_target(&self.path, path, |_, _| {}).is_some(),
+                    "Legacy magentoPath must stay inside this project."
+                );
+                Ok(path.to_owned())
             })
             .transpose()?;
         let settings = Settings {
             enabled: legacy.enabled,
             magento_path: root,
-            cli_tool_candidates: self.validate_cli_candidates(&legacy.cli_tool_candidates)?,
+            cli_tool_candidates: self
+                .validate_cli_candidates(&legacy.cli_tool_candidates, |path| {
+                    path.encode_utf16().count()
+                })?,
             revision: legacy.revision,
             ..self.default_settings()
         };
@@ -334,7 +347,7 @@ impl Project {
         if args["cliToolCandidates"].is_array() {
             let candidates: Vec<String> = serde_json::from_value(args["cliToolCandidates"].clone())
                 .context("CLI wrapper candidates must be strings.")?;
-            after.cli_tool_candidates = self.validate_cli_candidates(&candidates)?;
+            after.cli_tool_candidates = self.validate_cli_candidates(&candidates, str::len)?;
         }
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
@@ -349,7 +362,11 @@ impl Project {
         Ok(after)
     }
 
-    fn validate_cli_candidates(&self, candidates: &[String]) -> Result<Vec<String>> {
+    fn validate_cli_candidates(
+        &self,
+        candidates: &[String],
+        measure_length: fn(&str) -> usize,
+    ) -> Result<Vec<String>> {
         ensure!(
             candidates.len() <= 100,
             "At most 100 CLI wrapper candidates are supported."
@@ -361,7 +378,7 @@ impl Project {
             let path = Path::new(value);
             ensure!(
                 !value.is_empty()
-                    && value.len() <= 1024
+                    && measure_length(value) <= 1024
                     && !value.chars().any(char::is_control)
                     && !path.is_absolute()
                     && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
