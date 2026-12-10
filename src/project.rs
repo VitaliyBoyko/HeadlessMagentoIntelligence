@@ -52,16 +52,16 @@ struct LegacySettings {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CliCandidateSource {
-    Native,
-    Legacy,
+enum CliCandidateValidation {
+    New,
+    Saved,
 }
 
-impl CliCandidateSource {
+impl CliCandidateValidation {
     fn fits_length_limit(self, path: &str) -> bool {
         let length = match self {
-            Self::Native => path.len(),
-            Self::Legacy => path.encode_utf16().count(),
+            Self::New => path.len(),
+            Self::Saved => path.encode_utf16().count(),
         };
         length <= MAX_CLI_CANDIDATE_LENGTH
     }
@@ -199,8 +199,11 @@ impl Project {
         let settings = Settings {
             enabled: legacy.enabled,
             magento_path: root,
-            cli_tool_candidates: self
-                .validate_cli_candidates(&legacy.cli_tool_candidates, CliCandidateSource::Legacy)?,
+            cli_tool_candidates: self.validate_cli_candidates(
+                &legacy.cli_tool_candidates,
+                &[],
+                CliCandidateValidation::Saved,
+            )?,
             revision: legacy.revision,
             ..self.default_settings()
         };
@@ -362,8 +365,11 @@ impl Project {
         if args["cliToolCandidates"].is_array() {
             let candidates: Vec<String> = serde_json::from_value(args["cliToolCandidates"].clone())
                 .context("CLI wrapper candidates must be strings.")?;
-            after.cli_tool_candidates =
-                self.validate_cli_candidates(&candidates, CliCandidateSource::Native)?;
+            after.cli_tool_candidates = self.validate_cli_candidates(
+                &candidates,
+                &before.cli_tool_candidates,
+                CliCandidateValidation::New,
+            )?;
         }
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
@@ -381,7 +387,8 @@ impl Project {
     fn validate_cli_candidates(
         &self,
         candidates: &[String],
-        source: CliCandidateSource,
+        previous: &[String],
+        default_validation: CliCandidateValidation,
     ) -> Result<Vec<String>> {
         ensure!(
             candidates.len() <= 100,
@@ -389,12 +396,20 @@ impl Project {
         );
         let mut validated = Vec::new();
         for candidate in candidates {
-            let value = candidate.trim().replace('\\', "/");
-            let value = value.strip_prefix("./").unwrap_or(&value);
+            let normalized;
+            let (value, validation) = if previous.contains(candidate) {
+                (candidate.as_str(), CliCandidateValidation::Saved)
+            } else {
+                normalized = candidate.trim().replace('\\', "/");
+                (
+                    normalized.strip_prefix("./").unwrap_or(&normalized),
+                    default_validation,
+                )
+            };
             let path = Path::new(value);
             ensure!(
                 !value.is_empty()
-                    && source.fits_length_limit(value)
+                    && validation.fits_length_limit(value)
                     && !value.chars().any(char::is_control)
                     && !path.is_absolute()
                     && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
@@ -402,10 +417,10 @@ impl Project {
                 "CLI wrapper candidates must be project-relative paths without parent traversal."
             );
             let target = self.path.join(path);
-            let target = match source {
+            let target = match validation {
                 // Inspect the link itself even if the stored value ends in a slash.
-                CliCandidateSource::Legacy => target.components().collect(),
-                CliCandidateSource::Native => target,
+                CliCandidateValidation::Saved => target.components().collect(),
+                CliCandidateValidation::New => target,
             };
             for path in target.ancestors() {
                 match fs::symlink_metadata(path) {
@@ -413,7 +428,7 @@ impl Project {
                         let resolved = match path.canonicalize() {
                             Ok(path) => Some(path),
                             Err(error)
-                                if source == CliCandidateSource::Legacy
+                                if validation == CliCandidateValidation::Saved
                                     && error.kind() == ErrorKind::NotFound =>
                             {
                                 discovery::prospective_target(&self.path, &target, |_, _| {})
@@ -470,12 +485,12 @@ pub(crate) fn failure(status: &str, message: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::CliCandidateSource;
+    use super::CliCandidateValidation;
 
     #[test]
     fn legacy_cli_candidate_length_counts_utf16_code_units() {
         let boundary = format!("{}/php", "𐐀".repeat(510));
-        assert!(CliCandidateSource::Legacy.fits_length_limit(&boundary));
-        assert!(!CliCandidateSource::Legacy.fits_length_limit(&format!("{boundary}x")));
+        assert!(CliCandidateValidation::Saved.fits_length_limit(&boundary));
+        assert!(!CliCandidateValidation::Saved.fits_length_limit(&format!("{boundary}x")));
     }
 }

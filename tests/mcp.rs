@@ -2028,6 +2028,41 @@ mod legacy_settings {
         );
         assert_eq!(status["settings"]["magentoPath"], legacy["magentoPath"]);
         assert_eq!(server.module("Acme_Example")["total"], 1);
+
+        let mut candidates = status["settings"]["cliToolCandidates"]
+            .as_array()
+            .unwrap()
+            .clone();
+        candidates.push(json!("bin/composer"));
+        let edited = server.json(
+            "configure_magento_project",
+            json!({
+                "action":"configure", "cliToolCandidates":candidates
+            }),
+        );
+        assert_eq!(edited["status"], "ok", "{edited}");
+        assert_eq!(edited["settings"]["cliToolCandidates"], json!(candidates));
+
+        let outside = TempDir::new().unwrap();
+        let wrapper = project.join("bin/php");
+        fs::remove_file(&wrapper).unwrap();
+        symlink(outside.path().join("missing/php"), &wrapper).unwrap();
+        candidates.push(json!("bin/console"));
+        let rejected = server.json(
+            "configure_magento_project",
+            json!({
+                "action":"configure", "cliToolCandidates":candidates
+            }),
+        );
+        assert_eq!(rejected["status"], "invalid_request", "{rejected}");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("inside the project")
+        );
+        let current = server.json("configure_magento_project", json!({}));
+        assert_eq!(current["settings"], edited["settings"]);
     }
 
     #[cfg(unix)]
@@ -2070,6 +2105,30 @@ mod legacy_settings {
             status["settings"]["cliToolCandidates"],
             legacy["cliToolCandidates"]
         );
+        let mut candidates = status["settings"]["cliToolCandidates"]
+            .as_array()
+            .unwrap()
+            .clone();
+        candidates.push(json!("bin/composer"));
+        let edited = server.json(
+            "configure_magento_project",
+            json!({
+                "action":"configure", "cliToolCandidates":candidates
+            }),
+        );
+        assert_eq!(edited["status"], "ok", "{edited}");
+        assert_eq!(edited["settings"]["cliToolCandidates"], json!(candidates));
+
+        candidates.push(json!(format!("{wrapper}-new")));
+        let rejected = server.json(
+            "configure_magento_project",
+            json!({
+                "action":"configure", "cliToolCandidates":candidates
+            }),
+        );
+        assert_eq!(rejected["status"], "invalid_request", "{rejected}");
+        let current = server.json("configure_magento_project", json!({}));
+        assert_eq!(current["settings"], edited["settings"]);
     }
 
     #[test]
