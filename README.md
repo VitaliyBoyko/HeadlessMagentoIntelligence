@@ -58,6 +58,17 @@ Call `magento_maintenance` in the default `check` mode with paths relative to Ma
 
 Call `get_magento_indexing_exclusions` to see effective exclusions and pending index refresh. Use `configure_magento_indexing_exclusions` with `{"action":"preview","additionalPaths":[".runtime"]}` to inspect proposed changes. Apply or update saves the policy and reconciles the index. Reset clears managed exclusions until you apply a policy again. The index enforces its source roots independently of these settings.
 
+## Import settings from HCE
+
+Run the import for an existing HCE checkout before configuring it in the Rust server. Use the HCE workspace directory that contains both `magento-hce.pyz` and `settings/`. With the legacy launcher's default data directory, it is under `${XDG_DATA_HOME:-$HOME/.local/share}/magento-hce/projects/`.
+
+```sh
+target/release/magento-intelligence import-legacy-settings \
+  --project /path/to/checkout --legacy-workspace /path/to/hce/workspace
+```
+
+The import validates the saved project identity, Magento root, and wrapper paths. It copies the root, enabled setting, and wrapper list into a new Rust settings file and refuses to replace existing Rust settings. If you use `--state-dir` for the import, use the same directory with `serve`. To verify the setup, start the Rust server, call `get_magento_root_path`, and query a known module with `magento_inspect`.
+
 ## Analyze Magento upgrades
 
 Call `magento_compatibility` with `mode: "status"` to read the installed Magento release from the configured root's `composer.lock`. Use `mode: "upgrade"` with a project-relative `path` or exact `moduleName`. Supply `targetVersion` for an exact release or omit it to select the next published stable feature release.

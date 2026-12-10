@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -16,6 +17,8 @@ use crate::{
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
 const SETTINGS_VERSION: u32 = 1;
+const MAX_LEGACY_SETTINGS_BYTES: u64 = 65_536;
+const LEGACY_SETTINGS_VERSION: u32 = 1;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +37,17 @@ pub(crate) struct Settings {
     pub(crate) exclusions_reset: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) managed_exclusion_paths: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacySettings {
+    schema_version: u32,
+    project_path: PathBuf,
+    enabled: bool,
+    magento_path: Option<PathBuf>,
+    cli_tool_candidates: Vec<String>,
+    revision: u64,
 }
 
 fn default_exclusion_setting() -> bool {
@@ -76,38 +90,102 @@ impl Project {
     }
 
     fn settings_file(&self) -> PathBuf {
-        self.state
+        self.settings_file_in(&self.state)
+    }
+
+    fn settings_file_in(&self, workspace: &Path) -> PathBuf {
+        workspace
             .join("settings")
             .join(format!("{}.json", self.identity))
     }
 
+    fn default_settings(&self) -> Settings {
+        Settings {
+            schema_version: SETTINGS_VERSION,
+            project_path: self.path.clone(),
+            enabled: false,
+            magento_path: None,
+            cli_tool_candidates: [
+                "bin/magento",
+                "bin/n98-magerun2",
+                "bin/n98-magerun",
+                "bin/magerun",
+                "bin/cli",
+                "bin/console",
+                "bin/composer",
+                "bin/php",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            revision: 0,
+            exclude_generated_files: default_exclusion_setting(),
+            additional_excluded_paths: Vec::new(),
+            exclusions_reset: false,
+            managed_exclusion_paths: Vec::new(),
+        }
+    }
+
+    /// Copy the selected checkout's HCE settings into an unused native settings store.
+    pub fn import_legacy_settings(&self, workspace: &Path) -> Result<PathBuf> {
+        let source = self.settings_file_in(workspace);
+        let source_context = || {
+            format!(
+                "Cannot read legacy Magento settings at {}",
+                source.display()
+            )
+        };
+        ensure!(
+            source.metadata().with_context(source_context)?.is_file(),
+            "Legacy Magento settings must be a regular file: {}",
+            source.display()
+        );
+        let bytes = discovery::read_limited(&source, MAX_LEGACY_SETTINGS_BYTES)
+            .with_context(source_context)?;
+        let legacy: LegacySettings = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid legacy Magento settings at {}", source.display()))?;
+        ensure!(
+            legacy.schema_version == LEGACY_SETTINGS_VERSION,
+            "Unsupported legacy Magento settings schema version: {}",
+            legacy.schema_version
+        );
+        ensure!(
+            legacy.project_path.as_os_str() == self.path.as_os_str(),
+            "Legacy Magento settings project identity does not match {}",
+            self.path.display()
+        );
+        ensure!(
+            legacy.revision < i64::MAX as u64,
+            "Invalid legacy settings revision"
+        );
+        ensure!(
+            !legacy.enabled || legacy.magento_path.is_some(),
+            "magentoPath is required when Magento integration is enabled."
+        );
+        let root = legacy
+            .magento_path
+            .as_deref()
+            .map(|path| {
+                ensure!(path.is_absolute(), "Legacy magentoPath must be absolute.");
+                discovery::resolve_root(&self.path, path)
+            })
+            .transpose()?;
+        let settings = Settings {
+            enabled: legacy.enabled,
+            magento_path: root,
+            cli_tool_candidates: self.validate_cli_candidates(&legacy.cli_tool_candidates)?,
+            revision: legacy.revision,
+            ..self.default_settings()
+        };
+
+        let _lock = self.settings_lock()?;
+        let destination = self.settings_file();
+        write_settings(&destination, &settings, false)?;
+        Ok(destination)
+    }
+
     pub(crate) fn load(&self) -> Result<Settings> {
         let bytes = match discovery::read_limited(&self.settings_file(), MAX_SETTINGS_BYTES) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Settings {
-                    schema_version: SETTINGS_VERSION,
-                    project_path: self.path.clone(),
-                    enabled: false,
-                    magento_path: None,
-                    cli_tool_candidates: [
-                        "bin/magento",
-                        "bin/n98-magerun2",
-                        "bin/n98-magerun",
-                        "bin/magerun",
-                        "bin/cli",
-                        "bin/console",
-                        "bin/composer",
-                        "bin/php",
-                    ]
-                    .map(str::to_owned)
-                    .to_vec(),
-                    revision: 0,
-                    exclude_generated_files: default_exclusion_setting(),
-                    additional_excluded_paths: Vec::new(),
-                    exclusions_reset: false,
-                    managed_exclusion_paths: Vec::new(),
-                });
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(self.default_settings()),
             result => result?,
         };
         let settings: Settings =
@@ -207,7 +285,7 @@ impl Project {
     }
 
     pub(crate) fn store_settings(&self, settings: &Settings) -> Result<()> {
-        write_settings(&self.settings_file(), settings)
+        write_settings(&self.settings_file(), settings, true)
     }
 
     fn update(&mut self, args: &Value) -> Value {
@@ -253,53 +331,10 @@ impl Project {
                 .context("magentoPath is required when enabling Magento integration.")?;
             after.magento_path = Some(discovery::resolve_root(&self.path, root)?);
         }
-        if let Some(candidates) = args["cliToolCandidates"].as_array() {
-            ensure!(
-                candidates.len() <= 100,
-                "At most 100 CLI wrapper candidates are supported."
-            );
-            after.cli_tool_candidates.clear();
-            for candidate in candidates {
-                let value = candidate
-                    .as_str()
-                    .context("CLI wrapper candidates must be strings.")?;
-                let value = value.trim().replace('\\', "/");
-                let value = value.strip_prefix("./").unwrap_or(&value);
-                let path = Path::new(value);
-                ensure!(
-                    !value.is_empty()
-                        && value.len() <= 1024
-                        && !value.chars().any(char::is_control)
-                        && !path.is_absolute()
-                        && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
-                        && !value.split('/').any(|segment| segment == ".."),
-                    "CLI wrapper candidates must be project-relative paths without parent traversal."
-                );
-                let target = self.path.join(value);
-                let mut ancestor = Some(target.as_path());
-                while let Some(path) = ancestor {
-                    match fs::symlink_metadata(path) {
-                        Ok(_) => {
-                            ensure!(
-                                path.canonicalize()?.starts_with(&self.path),
-                                "CLI wrapper candidates must stay inside the project."
-                            );
-                            break;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            ancestor = path.parent()
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                if !after
-                    .cli_tool_candidates
-                    .iter()
-                    .any(|candidate| candidate == value)
-                {
-                    after.cli_tool_candidates.push(value.into());
-                }
-            }
+        if args["cliToolCandidates"].is_array() {
+            let candidates: Vec<String> = serde_json::from_value(args["cliToolCandidates"].clone())
+                .context("CLI wrapper candidates must be strings.")?;
+            after.cli_tool_candidates = self.validate_cli_candidates(&candidates)?;
         }
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
@@ -313,9 +348,49 @@ impl Project {
         after.advance_revision()?;
         Ok(after)
     }
+
+    fn validate_cli_candidates(&self, candidates: &[String]) -> Result<Vec<String>> {
+        ensure!(
+            candidates.len() <= 100,
+            "At most 100 CLI wrapper candidates are supported."
+        );
+        let mut validated = Vec::new();
+        for candidate in candidates {
+            let value = candidate.trim().replace('\\', "/");
+            let value = value.strip_prefix("./").unwrap_or(&value);
+            let path = Path::new(value);
+            ensure!(
+                !value.is_empty()
+                    && value.len() <= 1024
+                    && !value.chars().any(char::is_control)
+                    && !path.is_absolute()
+                    && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
+                    && !value.split('/').any(|segment| segment == ".."),
+                "CLI wrapper candidates must be project-relative paths without parent traversal."
+            );
+            let target = self.path.join(value);
+            for path in target.ancestors() {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        ensure!(
+                            path.canonicalize()?.starts_with(&self.path),
+                            "CLI wrapper candidates must stay inside the project."
+                        );
+                        break;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !validated.iter().any(|candidate| candidate == value) {
+                validated.push(value.into());
+            }
+        }
+        Ok(validated)
+    }
 }
 
-fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
+fn write_settings(path: &Path, settings: &Settings, replace_existing: bool) -> Result<()> {
     use std::io::Write;
     let bytes = serde_json::to_vec_pretty(settings)?;
     ensure!(
@@ -327,7 +402,17 @@ fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
     temporary.write_all(&bytes)?;
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
+    if replace_existing {
+        temporary.persist(path)?;
+    } else if let Err(error) = temporary.persist_noclobber(path) {
+        if error.error.kind() == ErrorKind::AlreadyExists {
+            anyhow::bail!(
+                "Native Magento settings already exist at {}",
+                path.display()
+            );
+        }
+        return Err(error.into());
+    }
     Ok(())
 }
 

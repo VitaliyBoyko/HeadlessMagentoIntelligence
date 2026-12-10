@@ -1793,6 +1793,170 @@ fn stdio_handles_notifications_and_invalid_frames() {
     assert_eq!(server.request("ping", json!({}))["result"], json!({}));
 }
 
+mod legacy_settings {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn write_legacy_settings(workspace: &Path, project: &Path, settings: &Value) -> PathBuf {
+        // HCE hashes the UTF-8 canonical project path, independently of the payload identity.
+        let key = format!("{:x}", Sha256::digest(project.to_str().unwrap()));
+        write_file(
+            workspace,
+            &format!("settings/{key}.json"),
+            settings.to_string(),
+        )
+    }
+
+    fn import(project: &Path, workspace: &Path, state: &Path) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_magento-intelligence"))
+            .arg("import-legacy-settings")
+            .arg("--project")
+            .arg(project)
+            .arg("--legacy-workspace")
+            .arg(workspace)
+            .arg("--state-dir")
+            .arg(state)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn imports_nested_settings_and_reopens_them_over_stdio() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(&project, "src/app/code/Acme/Example", "Acme_Example");
+        let legacy = json!({
+            "schemaVersion":1, "projectPath":project, "enabled":true,
+            "magentoPath":project.join("src"), "cliToolCandidates":["bin/magento","tools/php"],
+            "revision":7
+        });
+        let source = write_legacy_settings(workspace.path(), &project, &legacy);
+        let original = fs::read(&source).unwrap();
+
+        let mut server = Mcp::start(&project, state.path());
+        server.initialize();
+        let before = server.json("configure_magento_project", json!({}));
+        let destination = PathBuf::from(before["settingsFile"].as_str().unwrap());
+        assert_eq!(before["settings"]["enabled"], false);
+        assert!(!destination.exists());
+
+        let output = import(&project, workspace.path(), state.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert!(!state.path().join("index-v1").exists());
+        drop(server);
+
+        let mut restarted = Mcp::start(&project, state.path());
+        restarted.initialize();
+        let status = restarted.json("configure_magento_project", json!({}));
+        for (key, value) in legacy.as_object().unwrap() {
+            assert_eq!(status["settings"][key], *value, "{key}");
+        }
+        assert_eq!(status["configurationWritten"], false);
+        assert_eq!(status["settings"]["excludeGeneratedFiles"], true);
+        let root = restarted.json("get_magento_root_path", json!({}));
+        assert_eq!(root["magentoPath"], legacy["magentoPath"]);
+        assert_eq!(root["enabled"], true);
+        assert_eq!(restarted.module("Acme_Example")["total"], 1);
+
+        let updated = restarted.json(
+            "configure_magento_project",
+            json!({
+                "action":"configure", "enabled":false, "cliToolCandidates":["bin/php"]
+            }),
+        );
+        assert_eq!(updated["settings"]["revision"], 8);
+        let native = fs::read(&destination).unwrap();
+        let retry = import(&project, workspace.path(), state.path());
+        assert!(!retry.status.success());
+        assert!(String::from_utf8_lossy(&retry.stderr).contains("already exist"));
+        assert_eq!(fs::read(&destination).unwrap(), native);
+    }
+
+    #[test]
+    fn imports_disabled_settings_without_a_magento_root() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_legacy_settings(
+            workspace.path(),
+            &project,
+            &json!({
+                "schemaVersion":1, "projectPath":project, "enabled":false,
+                "magentoPath":null, "cliToolCandidates":[], "revision":3
+            }),
+        );
+
+        let output = import(&project, workspace.path(), state.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut server = Mcp::start(&project, state.path());
+        server.initialize();
+        let status = server.json("configure_magento_project", json!({}));
+        assert_eq!(status["settings"]["enabled"], false);
+        assert_eq!(status["settings"]["magentoPath"], Value::Null);
+        assert_eq!(status["settings"]["cliToolCandidates"], json!([]));
+        assert_eq!(status["settings"]["revision"], 3);
+    }
+
+    #[test]
+    fn rejects_invalid_legacy_settings_before_writing_native_state() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let outside = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let valid = json!({
+            "schemaVersion":1, "projectPath":project, "enabled":true,
+            "magentoPath":project, "cliToolCandidates":["bin/magento"], "revision":7
+        });
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), project.join("escape")).unwrap();
+        let cases = [
+            ("schemaVersion", json!(2), "schema version"),
+            ("projectPath", json!(outside.path()), "project identity"),
+            ("revision", json!(i64::MAX), "revision"),
+            ("magentoPath", Value::Null, "magentoPath is required"),
+            (
+                "magentoPath",
+                json!(project.join("missing")),
+                "existing directory",
+            ),
+            #[cfg(unix)]
+            (
+                "magentoPath",
+                json!(project.join("escape")),
+                "inside this project",
+            ),
+            (
+                "cliToolCandidates",
+                json!(["../outside/php"]),
+                "parent traversal",
+            ),
+        ];
+        for (key, value, message) in cases {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            write_legacy_settings(workspace.path(), &project, &invalid);
+            let output = import(&project, workspace.path(), state.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{key}: {invalid}");
+            assert!(stderr.contains(message), "{key}: {stderr}");
+            assert!(!state.path().join("settings").exists());
+        }
+    }
+}
+
 #[cfg(unix)]
 mod magerun {
     use super::*;
