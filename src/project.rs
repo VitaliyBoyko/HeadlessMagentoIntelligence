@@ -19,6 +19,7 @@ const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
 const SETTINGS_VERSION: u32 = 1;
 const MAX_LEGACY_SETTINGS_BYTES: u64 = 65_536;
 const LEGACY_SETTINGS_VERSION: u32 = 1;
+const MAX_CLI_CANDIDATE_LENGTH: usize = 1024;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -183,9 +184,7 @@ impl Project {
             enabled: legacy.enabled,
             magento_path: root,
             cli_tool_candidates: self
-                .validate_cli_candidates(&legacy.cli_tool_candidates, |path| {
-                    path.encode_utf16().count()
-                })?,
+                .validate_cli_candidates(&legacy.cli_tool_candidates, legacy_cli_candidate_fits)?,
             revision: legacy.revision,
             ..self.default_settings()
         };
@@ -347,7 +346,9 @@ impl Project {
         if args["cliToolCandidates"].is_array() {
             let candidates: Vec<String> = serde_json::from_value(args["cliToolCandidates"].clone())
                 .context("CLI wrapper candidates must be strings.")?;
-            after.cli_tool_candidates = self.validate_cli_candidates(&candidates, str::len)?;
+            after.cli_tool_candidates = self.validate_cli_candidates(&candidates, |path| {
+                path.len() <= MAX_CLI_CANDIDATE_LENGTH
+            })?;
         }
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
@@ -365,7 +366,7 @@ impl Project {
     fn validate_cli_candidates(
         &self,
         candidates: &[String],
-        measure_length: fn(&str) -> usize,
+        fits_length_limit: fn(&str) -> bool,
     ) -> Result<Vec<String>> {
         ensure!(
             candidates.len() <= 100,
@@ -378,7 +379,7 @@ impl Project {
             let path = Path::new(value);
             ensure!(
                 !value.is_empty()
-                    && measure_length(value) <= 1024
+                    && fits_length_limit(value)
                     && !value.chars().any(char::is_control)
                     && !path.is_absolute()
                     && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
@@ -405,6 +406,10 @@ impl Project {
         }
         Ok(validated)
     }
+}
+
+fn legacy_cli_candidate_fits(path: &str) -> bool {
+    path.encode_utf16().count() <= MAX_CLI_CANDIDATE_LENGTH
 }
 
 fn write_settings(path: &Path, settings: &Settings, replace_existing: bool) -> Result<()> {
@@ -435,4 +440,16 @@ fn write_settings(path: &Path, settings: &Settings, replace_existing: bool) -> R
 
 pub(crate) fn failure(status: &str, message: &str) -> Value {
     json!({"status":status,"successful":false,"message":message,"configurationWritten":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_cli_candidate_fits;
+
+    #[test]
+    fn legacy_cli_candidate_length_counts_utf16_code_units() {
+        let boundary = format!("{}/php", "𐐀".repeat(510));
+        assert!(legacy_cli_candidate_fits(&boundary));
+        assert!(!legacy_cli_candidate_fits(&format!("{boundary}x")));
+    }
 }

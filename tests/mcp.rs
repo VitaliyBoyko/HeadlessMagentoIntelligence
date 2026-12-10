@@ -1991,33 +1991,32 @@ mod legacy_settings {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn applies_the_hce_utf16_limit_to_imported_wrapper_paths() {
+    fn imports_unicode_wrapper_paths_over_1024_bytes_when_supported() {
         let checkout = TempDir::new().unwrap();
         let project = checkout.path().canonicalize().unwrap();
         let workspace = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
-        let wrapper = format!(
-            "{}/{}/php",
-            vec!["𐐀".repeat(60); 8].join("/"),
-            "𐐀".repeat(26)
-        );
-        let oversized = format!("{wrapper}x");
-        assert_eq!(wrapper.encode_utf16().count(), 1024);
+        let wrapper = format!("{}/php", vec!["界".repeat(36); 10].join("/"));
         assert!(wrapper.len() > 1024);
-        assert_eq!(oversized.encode_utf16().count(), 1025);
-        write_file(&project, &wrapper, "");
-        write_file(&project, &oversized, "");
-        let mut legacy = json!({
-            "schemaVersion":1, "projectPath":project, "enabled":true,
-            "magentoPath":project, "cliToolCandidates":[oversized], "revision":4
-        });
-        write_legacy_settings(workspace.path(), &project, &legacy);
-        let rejected = import(&project, workspace.path(), state.path());
-        assert!(!rejected.status.success());
-        assert!(!state.path().join("settings").exists());
+        let path = project.join(&wrapper);
+        let created =
+            fs::create_dir_all(path.parent().unwrap()).and_then(|()| fs::write(&path, ""));
+        match created {
+            Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                eprintln!(
+                    "Skipping the long wrapper fixture because the filesystem rejected its path length"
+                );
+                return;
+            }
+            result => result.unwrap(),
+        }
 
-        legacy["cliToolCandidates"] = json!([wrapper]);
+        let legacy = json!({
+            "schemaVersion":1, "projectPath":project, "enabled":true,
+            "magentoPath":project, "cliToolCandidates":[wrapper], "revision":4
+        });
         write_legacy_settings(workspace.path(), &project, &legacy);
         let output = import(&project, workspace.path(), state.path());
         assert!(
