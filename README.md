@@ -67,7 +67,18 @@ target/release/magento-intelligence import-legacy-settings \
   --project /path/to/checkout --legacy-workspace /path/to/hce/workspace
 ```
 
-The import validates the saved project identity, Magento root, and wrapper paths. It copies the root, enabled setting, and wrapper list into a new Rust settings file and refuses to replace existing Rust settings. A disabled project can retain a missing root inside the checkout. Restore or replace that directory before enabling Magento integration. If you use `--state-dir` for the import, use the same directory with `serve`. To verify the setup, start the Rust server, call `get_magento_root_path`, and query a known module with `magento_inspect`.
+The import validates the saved project identity, Magento root, and wrapper paths. It copies the root, enabled setting, and wrapper list into a new Rust settings file and refuses to replace existing Rust settings. A disabled project can retain a missing root inside the checkout. Restore or replace that directory before enabling Magento integration. If you use `--state-dir` for the import, use the same directory with `serve` and `setup-preview`.
+
+### Verify and configure a preview
+
+After importing settings or configuring the checkout with `configure_magento_project`, run the preview setup with the exact name of a module in the checkout.
+
+```sh
+target/release/magento-intelligence setup-preview \
+  --project /path/to/checkout --check-module Magento_Catalog
+```
+
+The command refreshes the Rust index for the saved Magento root and prints an MCP stdio configuration only after it finds the requested declaration. Add the emitted `magento-hce-preview` entry to your client alongside the legacy `magento-hce` entry. The preview uses absolute executable, project, and state paths.
 
 ## Analyze Magento upgrades
 
