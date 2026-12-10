@@ -1993,6 +1993,45 @@ mod legacy_settings {
 
     #[cfg(unix)]
     #[test]
+    fn preserves_legacy_wrappers_with_missing_in_project_targets() {
+        use std::os::unix::fs::symlink;
+
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path().canonicalize().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(&project, "src/app/code/Acme/Example", "Acme_Example");
+        let php = write_file(&project, "tools/php", "");
+        fs::create_dir(project.join("bin")).unwrap();
+        symlink("../tools/php", project.join("bin/php")).unwrap();
+        symlink("missing-tools", project.join("wrappers")).unwrap();
+        let legacy = json!({
+            "schemaVersion":1, "projectPath":project, "enabled":true,
+            "magentoPath":project.join("src"),
+            "cliToolCandidates":["bin/php","wrappers/composer","bin/magento"], "revision":4
+        });
+        write_legacy_settings(workspace.path(), &project, &legacy);
+        fs::remove_file(php).unwrap();
+
+        let output = import(&project, workspace.path(), state.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut server = Mcp::start(&project, state.path());
+        server.initialize();
+        let status = server.json("configure_magento_project", json!({}));
+        assert_eq!(
+            status["settings"]["cliToolCandidates"],
+            legacy["cliToolCandidates"]
+        );
+        assert_eq!(status["settings"]["magentoPath"], legacy["magentoPath"]);
+        assert_eq!(server.module("Acme_Example")["total"], 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn imports_unicode_wrapper_paths_over_1024_bytes_when_supported() {
         let checkout = TempDir::new().unwrap();
         let project = checkout.path().canonicalize().unwrap();
@@ -2045,7 +2084,15 @@ mod legacy_settings {
             "magentoPath":project, "cliToolCandidates":["bin/magento"], "revision":7
         });
         #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), project.join("escape")).unwrap();
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.path(), project.join("escape")).unwrap();
+            symlink(
+                outside.path().join("missing"),
+                project.join("escape-missing"),
+            )
+            .unwrap();
+        }
         let cases = [
             ("schemaVersion", json!(2), "schema version"),
             ("projectPath", json!(outside.path()), "project identity"),
@@ -2066,6 +2113,30 @@ mod legacy_settings {
                 "cliToolCandidates",
                 json!(["../outside/php"]),
                 "parent traversal",
+            ),
+            #[cfg(unix)]
+            (
+                "cliToolCandidates",
+                json!(["escape/php"]),
+                "inside the project",
+            ),
+            #[cfg(unix)]
+            (
+                "cliToolCandidates",
+                json!(["escape-missing"]),
+                "inside the project",
+            ),
+            #[cfg(unix)]
+            (
+                "cliToolCandidates",
+                json!(["escape-missing/php"]),
+                "inside the project",
+            ),
+            #[cfg(unix)]
+            (
+                "cliToolCandidates",
+                json!(["escape-missing/"]),
+                "inside the project",
             ),
         ];
         for (key, value, message) in cases {

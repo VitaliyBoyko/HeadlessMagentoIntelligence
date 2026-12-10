@@ -51,6 +51,22 @@ struct LegacySettings {
     revision: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliCandidateSource {
+    Native,
+    Legacy,
+}
+
+impl CliCandidateSource {
+    fn fits_length_limit(self, path: &str) -> bool {
+        let length = match self {
+            Self::Native => path.len(),
+            Self::Legacy => path.encode_utf16().count(),
+        };
+        length <= MAX_CLI_CANDIDATE_LENGTH
+    }
+}
+
 fn default_exclusion_setting() -> bool {
     true
 }
@@ -184,7 +200,7 @@ impl Project {
             enabled: legacy.enabled,
             magento_path: root,
             cli_tool_candidates: self
-                .validate_cli_candidates(&legacy.cli_tool_candidates, legacy_cli_candidate_fits)?,
+                .validate_cli_candidates(&legacy.cli_tool_candidates, CliCandidateSource::Legacy)?,
             revision: legacy.revision,
             ..self.default_settings()
         };
@@ -346,9 +362,8 @@ impl Project {
         if args["cliToolCandidates"].is_array() {
             let candidates: Vec<String> = serde_json::from_value(args["cliToolCandidates"].clone())
                 .context("CLI wrapper candidates must be strings.")?;
-            after.cli_tool_candidates = self.validate_cli_candidates(&candidates, |path| {
-                path.len() <= MAX_CLI_CANDIDATE_LENGTH
-            })?;
+            after.cli_tool_candidates =
+                self.validate_cli_candidates(&candidates, CliCandidateSource::Native)?;
         }
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
@@ -366,7 +381,7 @@ impl Project {
     fn validate_cli_candidates(
         &self,
         candidates: &[String],
-        fits_length_limit: fn(&str) -> bool,
+        source: CliCandidateSource,
     ) -> Result<Vec<String>> {
         ensure!(
             candidates.len() <= 100,
@@ -379,19 +394,34 @@ impl Project {
             let path = Path::new(value);
             ensure!(
                 !value.is_empty()
-                    && fits_length_limit(value)
+                    && source.fits_length_limit(value)
                     && !value.chars().any(char::is_control)
                     && !path.is_absolute()
                     && !value.as_bytes().get(1).is_some_and(|byte| *byte == b':')
                     && !value.split('/').any(|segment| segment == ".."),
                 "CLI wrapper candidates must be project-relative paths without parent traversal."
             );
-            let target = self.path.join(value);
+            let target = self.path.join(path);
+            let target = match source {
+                // Inspect the link itself even if the stored value ends in a slash.
+                CliCandidateSource::Legacy => target.components().collect(),
+                CliCandidateSource::Native => target,
+            };
             for path in target.ancestors() {
                 match fs::symlink_metadata(path) {
                     Ok(_) => {
+                        let resolved = match path.canonicalize() {
+                            Ok(path) => Some(path),
+                            Err(error)
+                                if source == CliCandidateSource::Legacy
+                                    && error.kind() == ErrorKind::NotFound =>
+                            {
+                                discovery::prospective_target(&self.path, &target, |_, _| {})
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
                         ensure!(
-                            path.canonicalize()?.starts_with(&self.path),
+                            resolved.is_some_and(|path| path.starts_with(&self.path)),
                             "CLI wrapper candidates must stay inside the project."
                         );
                         break;
@@ -406,10 +436,6 @@ impl Project {
         }
         Ok(validated)
     }
-}
-
-fn legacy_cli_candidate_fits(path: &str) -> bool {
-    path.encode_utf16().count() <= MAX_CLI_CANDIDATE_LENGTH
 }
 
 fn write_settings(path: &Path, settings: &Settings, replace_existing: bool) -> Result<()> {
@@ -444,12 +470,12 @@ pub(crate) fn failure(status: &str, message: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_cli_candidate_fits;
+    use super::CliCandidateSource;
 
     #[test]
     fn legacy_cli_candidate_length_counts_utf16_code_units() {
         let boundary = format!("{}/php", "𐐀".repeat(510));
-        assert!(legacy_cli_candidate_fits(&boundary));
-        assert!(!legacy_cli_candidate_fits(&format!("{boundary}x")));
+        assert!(CliCandidateSource::Legacy.fits_length_limit(&boundary));
+        assert!(!CliCandidateSource::Legacy.fits_length_limit(&format!("{boundary}x")));
     }
 }
