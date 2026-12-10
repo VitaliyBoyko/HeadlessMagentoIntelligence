@@ -50,13 +50,19 @@ impl Mcp {
             .arg("--project")
             .arg(project)
             .arg("--state-dir")
-            .arg(state)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+            .arg(state);
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        let mut child = command.spawn().unwrap();
+        Self::spawn(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -1818,6 +1824,152 @@ mod legacy_settings {
             .arg(state)
             .output()
             .unwrap()
+    }
+
+    fn setup_preview(directory: &Path, project: &Path, state: &Path, module: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_magento-intelligence"));
+        command
+            .current_dir(directory)
+            .arg("setup-preview")
+            .arg("--project")
+            .arg(project)
+            .arg("--state-dir")
+            .arg(state)
+            .arg("--check-module")
+            .arg(module);
+        command
+    }
+
+    #[test]
+    fn setup_preview_verifies_imported_settings_and_emits_a_working_stdio_entry() {
+        let fixture = TempDir::new().unwrap();
+        let directory = fixture.path().canonicalize().unwrap();
+        let project = directory.join("project with spaces");
+        let workspace = directory.join("legacy workspace");
+        let state = directory.join("rust state");
+        write_module(&project, "src/app/code/Acme/Example", "Acme_Example");
+        let client_config = r#"{"mcpServers":{"magento-hce":{"command":"legacy-launcher"}}}"#;
+        let client = write_file(&project, ".mcp.json", client_config);
+        let legacy = write_legacy_settings(
+            &workspace,
+            &project,
+            &json!({
+                "schemaVersion":1, "projectPath":project, "enabled":true,
+                "magentoPath":project.join("src"), "cliToolCandidates":["tools/php"],
+                "revision":7
+            }),
+        );
+        let original = fs::read(&legacy).unwrap();
+        assert!(import(&project, &workspace, &state).status.success());
+        let native = state.join("settings").join(legacy.file_name().unwrap());
+        let imported = fs::read(&native).unwrap();
+        assert!(!state.join("index-v1").exists());
+        let output = setup_preview(
+            &directory,
+            Path::new("project with spaces"),
+            Path::new("rust state"),
+            "Acme_Example",
+        )
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(state.join("index-v1").is_dir());
+        assert_eq!(fs::read(&legacy).unwrap(), original);
+        assert_eq!(fs::read(&native).unwrap(), imported);
+        assert_eq!(fs::read_to_string(client).unwrap(), client_config);
+        assert!(!project.join(".codex").exists());
+        assert!(!project.join(".idea").exists());
+
+        let configuration: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let servers = configuration["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        let entry = &servers["magento-hce-preview"];
+        assert_eq!(
+            entry["args"],
+            json!(["serve", "--project", project, "--state-dir", state])
+        );
+        let executable = Path::new(entry["command"].as_str().unwrap());
+        assert!(executable.is_absolute());
+        let args = entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap());
+        let mut command = Command::new(executable);
+        command.current_dir(&workspace).args(args);
+        let mut preview = Mcp::spawn(command);
+        preview.initialize();
+        let result = preview.module("Acme_Example");
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["records"][0]["path"], "src/app/code/Acme/Example");
+    }
+
+    #[test]
+    fn setup_preview_requires_an_exact_current_module_declaration() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path();
+        let state = TempDir::new().unwrap();
+        let module = write_module(project, "src/app/code/Acme/Example", "Acme_Example");
+        let mut server = Mcp::start(project, state.path());
+        server.initialize();
+        assert_eq!(server.configure()["successful"], true);
+        assert_eq!(server.module("Acme_Example")["total"], 1);
+        drop(server);
+        fs::write(
+            &module,
+            "<config><module name='Acme_ExampleExtra'/></config>",
+        )
+        .unwrap();
+
+        let output = setup_preview(project, project, state.path(), "Acme_Example")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("No exact module declaration"), "{error}");
+        assert!(error.contains("Acme_Example"), "{error}");
+
+        let retry = setup_preview(project, project, state.path(), "Acme_ExampleExtra")
+            .output()
+            .unwrap();
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert!(serde_json::from_slice::<Value>(&retry.stdout).is_ok());
+    }
+
+    #[test]
+    fn setup_preview_rejects_disabled_or_unavailable_roots() {
+        let checkout = TempDir::new().unwrap();
+        let project = checkout.path();
+        let state = TempDir::new().unwrap();
+        write_module(project, "src/app/code/Acme/Example", "Acme_Example");
+
+        let check_failure = |message: &str| {
+            let output = setup_preview(project, project, state.path(), "Acme_Example")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(message), "{error}");
+            assert!(!state.path().join("index-v1").exists());
+        };
+        check_failure("Magento integration is disabled");
+
+        let mut server = Mcp::start(project, state.path());
+        server.initialize();
+        assert_eq!(server.configure()["successful"], true);
+        drop(server);
+        fs::remove_dir_all(project.join("src")).unwrap();
+        check_failure("Magento root must be an existing directory inside this project");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     discovery,
     exclusions::{self, Policy},
-    index::{Index, acquire_lock},
+    index::{INITIAL_REFRESH_TIMEOUT, Index, acquire_lock},
 };
 
 const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
@@ -212,6 +212,47 @@ impl Project {
         let destination = self.settings_file();
         write_settings(&destination, &settings, false)?;
         Ok(destination)
+    }
+
+    /// Verify a module declaration before emitting a separate native MCP preview entry.
+    pub fn preview_configuration(&mut self, module: &str, executable: &Path) -> Result<Value> {
+        ensure!(!module.is_empty(), "--check-module requires a module name.");
+        let executable = executable
+            .to_str()
+            .context("The executable path must be UTF-8 for MCP configuration.")?;
+        let _lock = self.settings_lock()?;
+        let settings = self.load()?;
+        ensure!(
+            settings.enabled,
+            "Magento integration is disabled. Import settings or use configure_magento_project first."
+        );
+        let configured_root = settings
+            .magento_path
+            .as_deref()
+            .context("Magento root is not configured.")?;
+        let root = discovery::resolve_root(&self.path, configured_root)?;
+        let index = self.index(&root, exclusions::policy(&settings))?;
+        ensure!(
+            index.refresh(INITIAL_REFRESH_TIMEOUT)?,
+            "Magento index did not finish refreshing within {} seconds.",
+            INITIAL_REFRESH_TIMEOUT.as_secs()
+        );
+        ensure!(
+            index
+                .query(module, None)?
+                .iter()
+                .any(|record| record.name == module),
+            "No exact module declaration for {module} in {}.",
+            root.display()
+        );
+        let state = self
+            .state
+            .to_str()
+            .context("The state directory path must be UTF-8 for MCP configuration.")?;
+        Ok(json!({"mcpServers": {"magento-hce-preview": {
+            "command": executable,
+            "args": ["serve", "--project", self.path, "--state-dir", state]
+        }}}))
     }
 
     pub(crate) fn load(&self) -> Result<Settings> {
